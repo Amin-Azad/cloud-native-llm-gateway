@@ -1,0 +1,97 @@
+# ADR 0001: Gateway architecture
+
+- Status: Accepted
+- Date: 2026-11-26
+- Release: 1
+
+## Context
+Applications need to call LLMs without each one managing provider credentials, model choice
+and spend. `llm-gateway` is a standalone HTTP service that sits in front of model providers:
+it identifies the calling application, applies that tenant's rules and budget, calls the
+provider, and records exact spend. It must serve any HTTP client, run locally with no cloud
+credentials (mock provider), and contain no business logic of any one consumer.
+
+## Decision
+A single async Python service (FastAPI, psycopg 3 async pool, PostgreSQL 17) with five layers
+and one orchestration step. The ledger and provider layers are independent: neither imports
+the other. Only the request orchestration (`generate.py`) uses both:
+
+| Layer | Responsibility | Knows nothing about |
+| --- | --- | --- |
+| API (`api/`) | Versioned routes under `/v1`, request/response schemas, error mapping, OpenAPI | SQL, provider SDKs |
+| Auth (`auth.py`) | API key → application → tenant | Models, budgets |
+| Tenant config (`config.py`) | Load and validate `config/tenants/*.yaml` and `config/models.yaml` at startup; read-only afterwards | HTTP, database |
+| Ledger (`ledger/`) | Budget reservation, settlement, idempotency (ADR 0002) | Prompt text, provider SDKs |
+| Providers (`providers/`) | One interface; mock adapter in R1, Azure OpenAI in R2 | Tenants, budgets, HTTP clients of the gateway |
+| Orchestration (`generate.py`) | Runs the reserve → call → settle flow for one request | SQL details, provider SDKs |
+
+Request flow for `POST /v1/generate`, run by the orchestration: authenticate → resolve tenant → check model allowlist
+and input size → estimate maximum cost → reserve in the ledger (short transaction, committed)
+→ call the provider with no transaction open → settle in a new transaction → respond.
+
+**Credential → tenant mapping.** Each application listed in a tenant file gets one or more
+API keys from an admin CLI. A key has the form `lgw_<key_id>_<secret>`. The secret is 32
+random bytes, shown once and stored only as an Argon2id hash. The `api_keys` row stores
+`key_id`, `app_id`, `tenant_id`, the hash, and created/revoked timestamps. On each request the
+gateway looks up the row by `key_id` and verifies the hash. Argon2 is CPU-bound, so verification
+runs in worker threads behind a semaphore (bounded concurrency, default = CPU count) and never
+blocks the event loop; a burst of requests queues instead of saturating the CPU. The gateway then checks that the
+config still places `app_id` under the same `tenant_id`. Config validation rejects an
+`app_id` that appears in two tenants, so a key resolves to exactly one tenant. If an
+application is moved to another tenant in config, its old keys stop working instead of
+silently changing tenant. Requests never carry a tenant id. Request schemas forbid unknown
+fields, so a client-sent `tenant_id` is rejected with 422 instead of being ignored silently.
+
+**Provider interface.**
+
+```python
+class Provider(Protocol):
+    async def generate(self, request: ProviderRequest) -> ProviderResult: ...
+```
+
+`ProviderRequest` holds the provider model name, input text, `max_output_tokens` and a
+timeout. `ProviderResult` holds an `outcome`, the text, and the input/output token counts. The
+adapter classifies the outcome itself, because only it knows when a failure happened:
+- `success`: text and real token usage.
+- `failed`: the adapter can show the provider did not bill, e.g. the connection was refused
+  before any request was sent, or the provider documents that specific error as
+  non-billable. An HTTP 4xx status alone is not proof.
+- `unknown`: anything ambiguous (timeout, connection reset after sending, 5xx after the
+  request was accepted).
+When in doubt, an adapter must return `unknown`, never `failed`. The mock adapter is
+deterministic: output and token counts are derived from the input, and success / failed /
+timeout / unknown are selected by a gateway setting or by a test fixture. The mock adapter
+never reads the prompt to choose a behaviour. Adding a provider means adding one adapter and a
+`provider:` value in `models.yaml`. The API and ledger do not change.
+
+**No business-specific logic.** The core knows only tenants, applications, models, budgets
+and requests. A consumer's domain (products, documents) lives only in its own code and prompt
+text, which the gateway passes through without inspecting or logging. Example consumers live
+in `examples/` and use only the public API.
+
+## Alternatives considered
+| Option | Why not |
+| --- | --- |
+| LiteLLM proxy with its budget feature | Solves the problem off the shelf, but the point here is owning and proving the reservation/settlement correctness under concurrency |
+| Azure API Management in front of Azure OpenAI | Cloud-only, no local mock mode, a cost line of its own, and token-based limits rather than an exact spend ledger |
+| Tenant id sent by the client, key only proves "some valid app" | Lets any valid key spend another tenant's budget |
+| SHA-256 for API key hashes (fine for high-entropy keys) | Argon2id is the conservative choice. Its latency is not measured yet; if measurements show a problem, a verified-key cache is the first option to consider |
+| Sync framework (Flask/Django) | Provider calls take seconds; async keeps many in-flight calls cheap without one thread per request |
+
+## Consequences
+- Good: tenant isolation is enforced at one point (auth) and cannot be bypassed by request
+  content. Providers are swappable, and mock mode needs no credentials.
+- Good: the layering keeps the ledger testable on its own against real PostgreSQL.
+- Bad / trade-off: config is read only at startup, so changing a tenant needs a restart
+  (acceptable for R1). Argon2 adds CPU cost and latency per request; concurrency is
+  bounded, the cost is not yet measured.
+- Follow-up work: Azure OpenAI adapter (R2). Optional verified-key cache and rate limiting
+  go to the backlog.
+
+## How this is tested
+- Auth: missing, malformed, unknown, revoked and wrong-secret keys → 401. A body containing
+  `tenant_id` → 422. A key whose app was moved to another tenant → 401.
+- Authorization: a disallowed model → 403, and the provider spy shows zero calls.
+- Config: duplicate `app_id`, unknown model alias, bad budget string → the service refuses to
+  start.
+- Providers: each mock behaviour is mapped to the correct ledger outcome (details in ADR 0002).
