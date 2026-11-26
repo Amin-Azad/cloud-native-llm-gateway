@@ -1,0 +1,18 @@
+# Example tenant for llm-gateway (R1, mock mode).
+# Generic on purpose: no dependency on NordicShop or any other application.
+# No secrets in this file. API keys are created with the admin script and stored hashed.
+tenant_id: demo-retail
+display_name: Demo Retail Co
+owner: demo-retail-team
+applications:
+  - app_id: product-description-example
+    description: Example consumer in examples/product-description/
+allowed_models: [mock-small, mock-large]
+monthly_budget_usd: "5.00"         # string on purpose: parsed as Decimal, stored as micro-USD
+max_input_chars: 4000              # larger input is rejected before any budget reservation
+max_output_tokens: 300
+data_classification: synthetic-only
+
+# Reserved for the backlog: validated in R1, NOT enforced.
+requests_per_minute: 20
+cache: none

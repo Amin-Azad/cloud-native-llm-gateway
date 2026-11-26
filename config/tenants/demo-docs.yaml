@@ -1,0 +1,17 @@
+# Second example tenant: tiny budget and only the small model, so the budget-cap and
+# denied-model tests have something to hit.
+tenant_id: demo-docs
+display_name: Demo Documents Ltd
+owner: demo-docs-team
+applications:
+  - app_id: document-summary-example
+    description: Example consumer in examples/document-summary/
+allowed_models: [mock-small]
+monthly_budget_usd: "0.50"
+max_input_chars: 8000
+max_output_tokens: 200
+data_classification: synthetic-only
+
+# Reserved for the backlog: validated in R1, NOT enforced.
+requests_per_minute: 10
+cache: none

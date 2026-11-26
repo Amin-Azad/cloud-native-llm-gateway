@@ -1,0 +1,15 @@
+# Model aliases used by tenants. Prices are in micro-USD per 1,000 tokens.
+# The mock prices are FAKE, chosen only to make budget tests easy to reason about.
+# Real prices are added in R2 from the provider's published pricing, with a new pricing_version.
+pricing_version: mock-2026-11
+models:
+  mock-small:
+    provider: mock
+    input_micro_usd_per_1k_tokens: 500
+    output_micro_usd_per_1k_tokens: 1500
+    max_output_tokens: 500
+  mock-large:
+    provider: mock
+    input_micro_usd_per_1k_tokens: 5000
+    output_micro_usd_per_1k_tokens: 15000
+    max_output_tokens: 1000
