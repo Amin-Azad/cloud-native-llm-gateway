@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     db_pool_min_size: int = Field(default=1, ge=0, le=50)
     db_pool_max_size: int = Field(default=10, ge=1, le=100)
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
+    # Max concurrent Argon2 verifications PER PROCESS. A fixed value on purpose: os.cpu_count()
+    # ignores container CPU limits on Python 3.12.
+    auth_concurrency: int = Field(default=2, ge=1, le=32)
 
     @field_validator("database_url")
     @classmethod

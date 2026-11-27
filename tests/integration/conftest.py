@@ -7,16 +7,29 @@ the repo's .env as fallback. Error messages name user/host/port/database, never 
 
 from __future__ import annotations
 
+import io
+import logging
+import os
+import subprocess
+import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import psycopg
 import pytest
 from alembic import command
+from argon2 import PasswordHasher
+from fastapi.testclient import TestClient
 from alembic.config import Config
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from llm_gateway.auth import generate_key
+from llm_gateway.config import Settings
+from llm_gateway.log import configure_logging
+from llm_gateway.main import create_app
 from tests.conftest import REPO_ROOT
 
 START_HINT = "Start it with: scripts/dev-env.sh (once) && docker compose up -d postgres"
@@ -143,3 +156,111 @@ def runtime_conn(pg: PgUrls):
 def migrator_conn(pg: PgUrls):
     with psycopg.connect(pg.migration, connect_timeout=3) as conn:
         yield conn
+
+
+# --------------------------------------------------------------------------- API keys
+
+# Example applications from config/tenants/ (demo-retail allows two models, demo-docs one).
+RETAIL_APP, RETAIL_TENANT = "product-description-example", "demo-retail"
+DOCS_APP, DOCS_TENANT = "document-summary-example", "demo-docs"
+
+# Cheap Argon2 parameters keep tests fast. Verification reads the parameters from the stored
+# hash, so the gateway's own (default) hasher verifies these correctly.
+FAST_HASHER = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+
+
+@pytest.fixture
+def clean_api_keys(pg: PgUrls):
+    """Empty llm_gateway.api_keys before and after the test (test database only: `pg` has
+    verified the target)."""
+
+    def wipe() -> None:
+        with psycopg.connect(pg.migration, connect_timeout=3) as conn:
+            conn.execute("DELETE FROM llm_gateway.api_keys")
+
+    wipe()
+    yield
+    wipe()
+
+
+@pytest.fixture
+def insert_key(pg: PgUrls, clean_api_keys):
+    """Insert a key row as the migration role (the only role that may), return the key."""
+
+    def _insert(app_id: str, tenant_id: str, revoked: bool = False):
+        key = generate_key(FAST_HASHER)
+        with psycopg.connect(pg.migration, connect_timeout=3) as conn:
+            conn.execute(
+                "INSERT INTO llm_gateway.api_keys "
+                "(key_id, app_id, tenant_id, secret_hash, revoked_at) VALUES (%s, %s, %s, %s, %s)",
+                (
+                    key.key_id,
+                    app_id,
+                    tenant_id,
+                    key.secret_hash,
+                    datetime.now(timezone.utc) if revoked else None,
+                ),
+            )
+        return key
+
+    return _insert
+
+
+class SpyHandler:
+    """Stands in for the generate placeholder; records every call."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def __call__(self, principal, body):
+        self.calls.append((principal, body))
+        return {"placeholder": True, "tenant_id": principal.tenant_id}
+
+
+@pytest.fixture
+def gateway(pg: PgUrls, repo_config_dir, clean_api_keys):
+    """The real app against the real test database, with the generate handler replaced by a
+    spy. `repo_config_dir` is the repo's example config."""
+    settings = Settings(_env_file=None, database_url=pg.runtime, config_dir=repo_config_dir)
+    app = create_app(settings)
+    spy = SpyHandler()
+    app.state.generate_handler = spy
+    with TestClient(app) as client:
+        yield SimpleNamespace(app=app, client=client, spy=spy, config=app.state.gateway_config)
+
+
+@pytest.fixture
+def log_stream():
+    stream = io.StringIO()
+    configure_logging("DEBUG", stream=stream)
+    yield stream
+    logging.getLogger().handlers.clear()
+
+
+@pytest.fixture
+def run_admin(tmp_path, repo_config_dir):
+    """Run `python -m llm_gateway.admin` as a subprocess in a clean environment.
+
+    cwd is an empty temp directory, so the repo's real .env is never read, and the environment
+    is built from scratch (no inherited LLMGW_* variables). PGOPTIONS forces an empty
+    search_path for the connection, so an unqualified table name in admin.py would fail.
+    """
+
+    def _run(*args: str, database_url: str | None):
+        env = {
+            "PATH": os.environ["PATH"],
+            "LLMGW_CONFIG_DIR": str(repo_config_dir),
+            "PGOPTIONS": "-c search_path=public",
+        }
+        if database_url is not None:
+            env["LLMGW_MIGRATION_DATABASE_URL"] = database_url
+        return subprocess.run(
+            [sys.executable, "-m", "llm_gateway.admin", *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    return _run

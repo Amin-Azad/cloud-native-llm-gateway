@@ -10,6 +10,7 @@ requires-python = ">=3.12,<3.13"
 # Direct dependencies are pinned exactly. The full transitive set is pinned in constraints.txt.
 dependencies = [
     "alembic==1.20.1",
+    "argon2-cffi==25.1.0",
     "fastapi==0.162.5",
     "psycopg==3.3.8",
     "psycopg-binary==3.3.8",
