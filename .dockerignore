@@ -1,0 +1,20 @@
+# Only what the image needs is sent to the Docker daemon. Secrets and private files stay out.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.git/
+.github/
+.venv/
+.claude/
+CLAUDE.md
+docs/
+tests/
+examples/
+scripts/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.coverage
+htmlcov/

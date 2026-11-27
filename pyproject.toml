@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-gateway"
+version = "0.1.0.dev0"
+description = "Independent multi-tenant LLM gateway with an exact spend ledger"
+requires-python = ">=3.12,<3.13"
+# Direct dependencies are pinned exactly. The full transitive set is pinned in constraints.txt.
+dependencies = [
+    "alembic==1.20.1",
+    "fastapi==0.162.5",
+    "psycopg==3.3.8",
+    "psycopg-binary==3.3.8",
+    "psycopg-pool==3.3.3",
+    "pydantic==2.14.3",
+    "pydantic-settings==2.16.2",
+    "PyYAML==6.0.3",
+    "structlog==26.1.0",
+    "uvicorn==0.54.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx==0.28.1",
+    "pytest==9.2.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+markers = [
+    "postgres: needs real PostgreSQL; the test FAILS (never skips) if it is unreachable",
+]

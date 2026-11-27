@@ -5,10 +5,12 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+*.egg-info/
 
 # Secrets and local config
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 

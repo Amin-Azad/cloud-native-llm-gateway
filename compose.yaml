@@ -1,0 +1,72 @@
+# Local stack: PostgreSQL 17 + one-shot migrations + gateway (mock provider, no Azure).
+# Ports are published on 127.0.0.1 only. Values come from .env (scripts/dev-env.sh) via
+# Compose interpolation; each service receives only the variables listed under its
+# `environment:`. No service uses `env_file`.
+name: llm-gateway
+
+x-gateway-image: &gateway-image
+  image: llm-gateway:dev
+  build: .
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${LLMGW_POSTGRES_PASSWORD:?run scripts/dev-env.sh first}
+      # Used only by the one-time bootstrap script to create the two roles.
+      LLMGW_MIGRATOR_PASSWORD: ${LLMGW_MIGRATOR_PASSWORD:?run scripts/dev-env.sh first}
+      LLMGW_APP_PASSWORD: ${LLMGW_APP_PASSWORD:?run scripts/dev-env.sh first}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${LLMGW_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *gateway-image
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      LLMGW_MIGRATION_DATABASE_URL: postgresql://llm_gateway_migrator:${LLMGW_MIGRATOR_PASSWORD:?run scripts/dev-env.sh first}@postgres:5432/llm_gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  gateway:
+    <<: *gateway-image
+    environment:
+      LLMGW_DATABASE_URL: postgresql://llm_gateway_app:${LLMGW_APP_PASSWORD:?run scripts/dev-env.sh first}@postgres:5432/llm_gateway
+      LLMGW_CONFIG_DIR: /app/config
+      LLMGW_HOST: 0.0.0.0
+      LLMGW_PORT: "8080"
+      LLMGW_LOG_LEVEL: INFO
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:${LLMGW_GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  pgdata:

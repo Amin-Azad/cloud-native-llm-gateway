@@ -1,0 +1,187 @@
+"""Configuration validation (no database)."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from llm_gateway.config import ConfigError, Settings, load_config, load_settings
+
+MARKER = "VALUE-MARKER-c41d"
+
+
+@pytest.fixture
+def cfg(tmp_path: Path, repo_config_dir: Path) -> Path:
+    target = tmp_path / "config"
+    shutil.copytree(repo_config_dir, target)
+    return target
+
+
+def edit(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert text.count(old) == 1, f"fixture drift: {old!r} not found exactly once in {path.name}"
+    path.write_text(text.replace(old, new))
+
+
+def expect_error(cfg: Path, *fragments: str) -> str:
+    with pytest.raises(ConfigError) as info:
+        load_config(cfg)
+    message = str(info.value)
+    for fragment in fragments:
+        assert fragment in message, message
+    return message
+
+
+# --------------------------------------------------------------------------- valid config
+
+
+def test_repo_config_loads(repo_config_dir):
+    config = load_config(repo_config_dir)
+    assert config.pricing_version == "mock-2026-11"
+    assert set(config.tenants) == {"demo-retail", "demo-docs"}
+    assert config.app_to_tenant == {
+        "product-description-example": "demo-retail",
+        "document-summary-example": "demo-docs",
+    }
+    assert config.tenants["demo-retail"].monthly_budget_micro_usd == 5_000_000
+    assert config.tenants["demo-docs"].monthly_budget_micro_usd == 500_000
+    assert config.models["mock-small"].input_micro_usd_per_1k_tokens == 500
+
+
+def test_output_limits_below_api_default_are_accepted(cfg):
+    """The effective cap is min(request, tenant, model) (ADR 0002, API v1), so small
+    tenant and model limits are valid configuration."""
+    edit(cfg / "models.yaml", "max_output_tokens: 500", "max_output_tokens: 100")
+    edit(cfg / "tenants" / "demo-docs.yaml", "max_output_tokens: 200", "max_output_tokens: 50")
+    config = load_config(cfg)
+    assert config.models["mock-small"].max_output_tokens == 100
+    assert config.tenants["demo-docs"].max_output_tokens == 50
+
+
+@pytest.mark.parametrize(
+    ("budget", "micro"),
+    [("0", 0), ("0.000001", 1), ("1234.567891", 1_234_567_891), ("1000000", 1_000_000_000_000)],
+)
+def test_budget_converts_exactly(cfg, budget, micro):
+    edit(cfg / "tenants" / "demo-docs.yaml", '"0.50"', f'"{budget}"')
+    assert load_config(cfg).tenants["demo-docs"].monthly_budget_micro_usd == micro
+
+
+# --------------------------------------------------------------------------- invalid config
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ['"0.1234567"', '"-1.00"', '"1000000.000001"', '"1e3"', '"NaN"', '"5,00"', '" 5.00"', '"05"'],
+)
+def test_invalid_budget_strings_rejected_without_value(cfg, bad):
+    edit(cfg / "tenants" / "demo-docs.yaml", '"0.50"', bad)
+    message = expect_error(cfg, "tenants/demo-docs.yaml: monthly_budget_usd")
+    assert bad.strip('"') not in message
+
+
+@pytest.mark.parametrize("bad", ["0.50", "1", "true"])
+def test_budget_must_be_a_string(cfg, bad):
+    edit(cfg / "tenants" / "demo-docs.yaml", '"0.50"', bad)
+    expect_error(cfg, "tenants/demo-docs.yaml: monthly_budget_usd")
+
+
+@pytest.mark.parametrize("bad", ["500.0", '"500"', "true", "-1", "1000000001"])
+def test_prices_must_be_strict_bounded_integers(cfg, bad):
+    edit(cfg / "models.yaml", "input_micro_usd_per_1k_tokens: 500\n", f"input_micro_usd_per_1k_tokens: {bad}\n")
+    expect_error(cfg, "models.yaml: models.mock-small.input_micro_usd_per_1k_tokens")
+
+
+def test_app_id_must_be_globally_unique(cfg):
+    edit(
+        cfg / "tenants" / "demo-retail.yaml",
+        "app_id: product-description-example",
+        "app_id: document-summary-example",
+    )
+    expect_error(cfg, "applications.0.app_id is already used in tenants/")
+
+
+def test_app_id_unique_within_tenant(cfg):
+    edit(
+        cfg / "tenants" / "demo-docs.yaml",
+        "    description: Example consumer in examples/document-summary/\n",
+        "    description: x\n  - app_id: document-summary-example\n    description: y\n",
+    )
+    expect_error(cfg, "tenants/demo-docs.yaml: applications", "app_id values must be unique")
+
+
+def test_unknown_model_reference_rejected(cfg):
+    edit(cfg / "tenants" / "demo-docs.yaml", "[mock-small]", f"[mock-small, {MARKER.lower()}]")
+    message = expect_error(cfg, "tenants/demo-docs.yaml: allowed_models.1 is not defined in models.yaml")
+    assert MARKER.lower() not in message
+
+
+def test_unknown_field_rejected(cfg):
+    edit(cfg / "tenants" / "demo-docs.yaml", "cache: none", f"cache: none\nsurprise: {MARKER}")
+    message = expect_error(cfg, "tenants/demo-docs.yaml: surprise: Extra inputs are not permitted")
+    assert MARKER not in message
+
+
+def test_filename_must_match_tenant_id(cfg):
+    (cfg / "tenants" / "demo-docs.yaml").rename(cfg / "tenants" / "other-name.yaml")
+    expect_error(cfg, "tenants/other-name.yaml: tenant_id must equal the file name")
+
+
+def test_duplicate_yaml_key_rejected(cfg):
+    edit(cfg / "tenants" / "demo-docs.yaml", "cache: none", f'cache: none\nmonthly_budget_usd: "{MARKER}"')
+    message = expect_error(cfg, "tenants/demo-docs.yaml: duplicate key at line")
+    assert MARKER not in message
+
+
+def test_invalid_yaml_reports_position_only(cfg):
+    edit(cfg / "tenants" / "demo-docs.yaml", "cache: none", f"cache: [{MARKER}")
+    message = expect_error(cfg, "tenants/demo-docs.yaml: invalid YAML at line")
+    assert MARKER not in message
+
+
+def test_only_mock_provider_in_r1(cfg):
+    edit(cfg / "models.yaml", "provider: mock\n    input_micro_usd_per_1k_tokens: 5000", "provider: azure\n    input_micro_usd_per_1k_tokens: 5000")
+    expect_error(cfg, "models.yaml: models.mock-large.provider")
+
+
+def test_no_tenant_files(cfg):
+    for f in (cfg / "tenants").glob("*.yaml"):
+        f.unlink()
+    expect_error(cfg, "tenants/: no tenant files")
+
+
+def test_all_errors_are_reported_together(cfg):
+    edit(cfg / "tenants" / "demo-docs.yaml", '"0.50"', "0.50")
+    edit(cfg / "tenants" / "demo-retail.yaml", "cache: none", "cache: redis")
+    expect_error(cfg, "tenants/demo-docs.yaml: monthly_budget_usd", "tenants/demo-retail.yaml: cache")
+
+
+# --------------------------------------------------------------------------- settings
+
+
+def test_env_var_wins_over_dotenv(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("LLMGW_DATABASE_URL=postgresql://from-dotenv/db\nLLMGW_LOG_LEVEL=DEBUG\n")
+    monkeypatch.setenv("LLMGW_DATABASE_URL", "postgresql://from-env/db")
+    settings = Settings(_env_file=env_file)
+    assert settings.database_url.get_secret_value() == "postgresql://from-env/db"
+    assert settings.log_level == "DEBUG"  # only in .env: fallback applies
+
+
+def test_settings_never_expose_password(monkeypatch):
+    monkeypatch.setenv("LLMGW_DATABASE_URL", f"postgresql://u:{MARKER}@h/db")
+    settings = load_settings(_env_file=None)
+    assert MARKER not in repr(settings)
+    assert MARKER not in str(settings.model_dump())
+
+
+def test_settings_errors_hide_values(monkeypatch):
+    monkeypatch.setenv("LLMGW_DATABASE_URL", f"mysql://u:{MARKER}@h/db")
+    monkeypatch.setenv("LLMGW_PORT", MARKER)
+    with pytest.raises(ConfigError) as info:
+        load_settings(_env_file=None)
+    message = str(info.value)
+    assert "settings: database_url" in message and "settings: port" in message
+    assert MARKER not in message
