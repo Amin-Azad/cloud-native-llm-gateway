@@ -13,6 +13,7 @@ from alembic import context
 from sqlalchemy import create_engine, pool, text
 
 SCHEMA = "llm_gateway"
+MIGRATION_ROLE = "llm_gateway_migrator"
 
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -31,6 +32,9 @@ def _url() -> str:
 def run_migrations_online() -> None:
     engine = create_engine(_url(), poolclass=pool.NullPool, connect_args={"connect_timeout": 5})
     with engine.connect() as connection:
+        # Checked first: nothing else runs on a connection with the wrong identity.
+        if connection.execute(text("SELECT current_user")).scalar_one() != MIGRATION_ROLE:
+            raise RuntimeError(f"migrations must run as {MIGRATION_ROLE}")
         is_superuser = connection.execute(
             text("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
         ).scalar_one()

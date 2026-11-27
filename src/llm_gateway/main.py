@@ -17,11 +17,11 @@ from llm_gateway.log import RequestLogMiddleware
 
 
 async def _validation_error(_request: Request, exc: Exception) -> JSONResponse:
-    # Name the failing locations only; never echo the submitted input.
+    # Fixed message: field names, values and locations are client-controlled, so none of
+    # them are echoed. Clients can consult /openapi.json for the schema.
     assert isinstance(exc, RequestValidationError)
-    locations = sorted({".".join(str(p) for p in e["loc"]) for e in exc.errors()})
     return JSONResponse(
-        {"error": {"code": "validation_error", "message": "Invalid request: " + ", ".join(locations)}},
+        {"error": {"code": "validation_error", "message": "Request validation failed."}},
         status_code=422,
     )
 

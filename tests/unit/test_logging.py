@@ -144,6 +144,14 @@ def client(log_stream, repo_config_dir):
     async def crash() -> dict:
         raise RuntimeError(f"crash with {SECRET}")
 
+    @app.get("/_test/item/{item_id}")
+    async def item(item_id: str) -> dict:
+        return {"ok": True}
+
+    @app.get("/_test/crash/{marker}")
+    async def crash_with_path(marker: str) -> dict:
+        raise RuntimeError("boom")
+
     with TestClient(app, raise_server_exceptions=False) as c:
         yield c
 
@@ -159,6 +167,80 @@ def test_request_body_and_auth_header_are_not_logged_or_echoed(client, log_strea
     assert SECRET not in resp.text
     assert SECRET not in log_stream.getvalue()
     assert any(line.get("event") == "http_request" for line in _lines(log_stream))
+
+
+def _http_lines(stream: io.StringIO) -> list[dict]:
+    return [l for l in _lines(stream) if l.get("event") in ("http_request", "unhandled_error")]
+
+
+def _without_test_client_logs(stream: io.StringIO) -> str:
+    """All log output except lines from the httpx test client, which logs the full request
+    URL into this stream. Every other logger (gateway, uvicorn, psycopg...) stays checked."""
+    return "\n".join(json.dumps(l) for l in _lines(stream) if l.get("logger") != "httpx")
+
+
+def test_matched_route_logs_template_not_raw_path(client, log_stream):
+    resp = client.get(f"/_test/item/{SECRET}")
+    assert resp.status_code == 200
+    assert SECRET not in _without_test_client_logs(log_stream)
+    (line,) = _http_lines(log_stream)
+    assert line["route"] == "/_test/item/{item_id}"
+    assert line["method"] == "GET"
+    assert line["status"] == 200
+    assert isinstance(line["duration_ms"], float)
+    assert "path" not in line
+
+
+def test_unmatched_route_logs_placeholder(client, log_stream):
+    resp = client.get(f"/no/such/{SECRET}?q={SECRET}")
+    assert resp.status_code == 404
+    assert SECRET not in _without_test_client_logs(log_stream)
+    (line,) = _http_lines(log_stream)
+    assert line["route"] == "(unmatched)"
+    assert line["status"] == 404
+
+
+def test_crash_on_matched_route_logs_template_not_raw_path(client, log_stream):
+    resp = client.get(f"/_test/crash/{SECRET}")
+    assert resp.status_code == 500
+    assert SECRET not in _without_test_client_logs(log_stream)
+    lines = _http_lines(log_stream)
+    assert {l["event"] for l in lines} == {"unhandled_error", "http_request"}
+    assert all(l["route"] == "/_test/crash/{marker}" for l in lines)
+
+
+def test_nonstandard_method_is_logged_as_other(client, log_stream):
+    client.request(f"M{SECRET.replace('-', '')}", "/_test/item/x")
+    assert SECRET.replace("-", "") not in _without_test_client_logs(log_stream)
+    (line,) = _http_lines(log_stream)
+    assert line["method"] == "OTHER"
+
+
+def test_validation_error_is_generic_and_echoes_nothing(client, log_stream):
+    resp = client.post(
+        "/_test/echo",
+        json={"model": SECRET, f"field_{SECRET}": SECRET, "tenant_id": SECRET},
+    )
+    assert resp.status_code == 422
+    assert resp.json() == {
+        "error": {"code": "validation_error", "message": "Request validation failed."}
+    }
+    assert SECRET not in resp.text
+    assert SECRET not in log_stream.getvalue()
+
+
+def test_validation_error_with_secret_only_in_field_name(client, log_stream):
+    resp = client.post("/_test/echo", json={"model": "ok", SECRET: 1})
+    assert resp.status_code == 422
+    assert SECRET not in resp.text
+    assert SECRET not in log_stream.getvalue()
+
+
+def test_validation_error_with_secret_in_wrong_typed_value(client, log_stream):
+    resp = client.post("/_test/echo", json={"model": {"x": SECRET}})
+    assert resp.status_code == 422
+    assert SECRET not in resp.text
+    assert SECRET not in log_stream.getvalue()
 
 
 def test_unhandled_error_returns_generic_500_and_logs_type_only(client, log_stream):

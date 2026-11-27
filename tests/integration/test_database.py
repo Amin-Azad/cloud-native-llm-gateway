@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import psycopg
 import pytest
+from alembic import command
 from alembic.script import ScriptDirectory
 from psycopg import errors
 
@@ -28,7 +29,18 @@ def test_connected_as_expected_roles(runtime_conn, migrator_conn):
 def test_migrations_at_head(pg, migrator_conn):
     head = ScriptDirectory.from_config(alembic_config(pg.migration)).get_current_head()
     (version,) = migrator_conn.execute(f"SELECT version_num FROM {SCHEMA}.alembic_version").fetchone()
-    assert version == head == "0001"
+    assert head, "no Alembic script head found"
+    assert version == head, "database revision differs from the script head"
+
+
+def test_migrations_refuse_a_non_migrator_identity(pg, migrator_conn):
+    """The runtime role (never a superuser) must not be able to run migrations."""
+    before = migrator_conn.execute(f"SELECT version_num FROM {SCHEMA}.alembic_version").fetchone()
+    migrator_conn.rollback()
+    with pytest.raises(RuntimeError, match="must run as llm_gateway_migrator"):
+        command.upgrade(alembic_config(pg.runtime), "head")
+    after = migrator_conn.execute(f"SELECT version_num FROM {SCHEMA}.alembic_version").fetchone()
+    assert after == before
 
 
 def test_roles_have_no_elevated_attributes(runtime_conn):

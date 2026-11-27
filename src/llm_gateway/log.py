@@ -118,11 +118,32 @@ def configure_logging(level: str = "INFO", stream: IO[str] | None = None) -> Non
     logging.getLogger("uvicorn.access").disabled = True  # replaced by RequestLogMiddleware
 
 
+UNMATCHED_ROUTE = "(unmatched)"
+_STANDARD_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+
+def _route_label(scope: Scope) -> str:
+    """The matched route template (e.g. /v1/generate), never the client's raw path.
+
+    Starlette sets scope["route"] once routing matched. Unmatched requests (404s, scans)
+    get a fixed placeholder, so client-controlled path text cannot reach the logs.
+    """
+    route_path = getattr(scope.get("route"), "path", None)
+    return route_path if isinstance(route_path, str) else UNMATCHED_ROUTE
+
+
+def _method_label(scope: Scope) -> str:
+    # Servers accept arbitrary method tokens, so log only the standard verbs.
+    method = scope.get("method")
+    return method if method in _STANDARD_METHODS else "OTHER"
+
+
 class RequestLogMiddleware:
-    """Logs one line per request (method, path, status, duration) and contains crashes.
+    """Logs one line per request (method, route template, status, duration), contains crashes.
 
     Unhandled exceptions become a generic 500 with only the exception type logged, so
-    exception messages never reach logs or clients. Bodies and query strings are not logged.
+    exception messages never reach logs or clients. Raw paths, query strings, headers and
+    bodies are never logged.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -147,7 +168,9 @@ class RequestLogMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         except Exception as exc:  # noqa: BLE001 - deliberate: contain and log the type only
-            self.log.error("unhandled_error", error_type=type(exc).__name__, path=scope["path"])
+            self.log.error(
+                "unhandled_error", error_type=type(exc).__name__, route=_route_label(scope)
+            )
             status = 500
             if not started:
                 await send(
@@ -167,8 +190,8 @@ class RequestLogMiddleware:
         finally:
             self.log.info(
                 "http_request",
-                method=scope["method"],
-                path=scope["path"],
+                method=_method_label(scope),
+                route=_route_label(scope),
                 status=status,
                 duration_ms=round((time.perf_counter() - start) * 1000, 1),
             )

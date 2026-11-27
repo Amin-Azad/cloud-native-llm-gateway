@@ -53,6 +53,71 @@ def alembic_config(url: str) -> Config:
     return cfg
 
 
+TEST_DATABASE = "llm_gateway_test"
+RUNTIME_ROLE = "llm_gateway_app"
+MIGRATION_ROLE = "llm_gateway_migrator"
+
+
+class WrongTestTarget(Exception):
+    """The configured connections do not point at the dedicated test database."""
+
+
+@dataclass(frozen=True)
+class ConnectionFacts:
+    """What a live connection reports about itself (never read from the DSN)."""
+
+    database: str  # current_database()
+    user: str  # current_user
+    server_id: str  # pg_control_system().system_identifier: unique per PostgreSQL cluster
+
+
+def verify_test_database_identity(runtime: ConnectionFacts, migration: ConnectionFacts) -> None:
+    """Raise WrongTestTarget unless both connections are the expected roles on the same
+    cluster and on the dedicated test database. Messages contain no credentials."""
+    problems = []
+    for label, facts in (("runtime", runtime), ("migration", migration)):
+        if facts.database != TEST_DATABASE:
+            problems.append(f"{label} connection is on database {facts.database!r}")
+    if runtime.user != RUNTIME_ROLE:
+        problems.append(f"runtime connection is authenticated as {runtime.user!r}")
+    if migration.user != MIGRATION_ROLE:
+        problems.append(f"migration connection is authenticated as {migration.user!r}")
+    if runtime.server_id != migration.server_id:
+        problems.append("runtime and migration connections are on different PostgreSQL servers")
+    if problems:
+        raise WrongTestTarget(
+            f"Refusing to run integration tests (expected database {TEST_DATABASE!r}, roles "
+            f"{RUNTIME_ROLE!r} / {MIGRATION_ROLE!r}, one server): " + "; ".join(problems)
+        )
+
+
+def _read_facts(conn: psycopg.Connection) -> ConnectionFacts:
+    database, user = conn.execute("SELECT current_database(), current_user").fetchone()
+    (server_id,) = conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()
+    return ConnectionFacts(database, user, str(server_id))
+
+
+def prepare_test_database(urls: PgUrls, connect=psycopg.connect, upgrade=command.upgrade) -> None:
+    """Verify the target, and only then run Alembic. `connect` and `upgrade` are injectable
+    so tests can prove a failed check never reaches Alembic."""
+    facts = {}
+    for label, url in (("runtime", urls.runtime), ("migration", urls.migration)):
+        try:
+            with connect(url, connect_timeout=3) as conn:
+                facts[label] = _read_facts(conn)
+        except psycopg.Error as exc:
+            pytest.fail(
+                f"PostgreSQL is not reachable as the {label} role at {_describe(url)} "
+                f"({type(exc).__name__}). {START_HINT}",
+                pytrace=False,
+            )
+    try:
+        verify_test_database_identity(facts["runtime"], facts["migration"])
+    except WrongTestTarget as exc:
+        pytest.fail(str(exc), pytrace=False)
+    upgrade(alembic_config(urls.migration), "head")
+
+
 @pytest.fixture(scope="session")
 def pg() -> PgUrls:
     try:
@@ -64,17 +129,7 @@ def pg() -> PgUrls:
             pytrace=False,
         )
     urls = PgUrls(s.database_url.get_secret_value(), s.migration_database_url.get_secret_value())
-    for label, url in (("runtime", urls.runtime), ("migration", urls.migration)):
-        try:
-            with psycopg.connect(url, connect_timeout=3) as conn:
-                conn.execute("SELECT 1")
-        except psycopg.Error as exc:
-            pytest.fail(
-                f"PostgreSQL is not reachable as the {label} role at {_describe(url)} "
-                f"({type(exc).__name__}). {START_HINT}",
-                pytrace=False,
-            )
-    command.upgrade(alembic_config(urls.migration), "head")
+    prepare_test_database(urls)
     return urls
 
 
