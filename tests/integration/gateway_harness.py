@@ -100,7 +100,7 @@ class Gateways:
 
     def wait_ready(self) -> None:
         deadline = time.monotonic() + STARTUP_SECONDS
-        for (proc, _out, err, _port), url in zip(self.procs, self.urls):
+        for (proc, _out, err, _port), url in zip(self.procs, self.urls, strict=True):
             while True:
                 if proc.poll() is not None:
                     pytest.fail(f"gateway exited early (code {proc.returncode}): {tail(err)!r}")

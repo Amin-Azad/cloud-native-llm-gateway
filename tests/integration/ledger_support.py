@@ -147,14 +147,14 @@ def request_row(pg, request_id: str) -> dict:
         cur = conn.execute("SELECT * FROM llm_gateway.requests WHERE id = %s", (request_id,))
         names = [c.name for c in cur.description]
         row = cur.fetchone()
-    return dict(zip(names, row)) if row else {}
+    return dict(zip(names, row, strict=True)) if row else {}
 
 
 def all_requests(pg) -> list[dict]:
     with psycopg.connect(pg.migration, connect_timeout=5) as conn:
         cur = conn.execute("SELECT * FROM llm_gateway.requests ORDER BY created_at")
         names = [c.name for c in cur.description]
-        return [dict(zip(names, r)) for r in cur.fetchall()]
+        return [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
 
 
 def counters(pg, tenant, period=None) -> dict:

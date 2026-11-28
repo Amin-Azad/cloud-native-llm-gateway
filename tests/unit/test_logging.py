@@ -162,13 +162,15 @@ def test_request_body_and_auth_header_are_not_logged_or_echoed(client, log_strea
 
 
 def _http_lines(stream: io.StringIO) -> list[dict]:
-    return [l for l in _lines(stream) if l.get("event") in ("http_request", "unhandled_error")]
+    return [
+        line for line in _lines(stream) if line.get("event") in ("http_request", "unhandled_error")
+    ]
 
 
 def _without_test_client_logs(stream: io.StringIO) -> str:
     """All log output except lines from the httpx test client, which logs the full request
     URL into this stream. Every other logger (gateway, uvicorn, psycopg...) stays checked."""
-    return "\n".join(json.dumps(l) for l in _lines(stream) if l.get("logger") != "httpx")
+    return "\n".join(json.dumps(line) for line in _lines(stream) if line.get("logger") != "httpx")
 
 
 def test_matched_route_logs_template_not_raw_path(client, log_stream):
@@ -197,8 +199,8 @@ def test_crash_on_matched_route_logs_template_not_raw_path(client, log_stream):
     assert resp.status_code == 500
     assert SECRET not in _without_test_client_logs(log_stream)
     lines = _http_lines(log_stream)
-    assert {l["event"] for l in lines} == {"unhandled_error", "http_request"}
-    assert all(l["route"] == "/_test/crash/{marker}" for l in lines)
+    assert {line["event"] for line in lines} == {"unhandled_error", "http_request"}
+    assert all(line["route"] == "/_test/crash/{marker}" for line in lines)
 
 
 def test_nonstandard_method_is_logged_as_other(client, log_stream):

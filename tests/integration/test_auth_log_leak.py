@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 
-from tests.integration.conftest import RETAIL_APP, RETAIL_TENANT
+from tests.integration.conftest import RETAIL_APP
 
 URL = "/v1/generate"
 BODY = {"model": "mock-small", "input": "PROMPT-TEXT-MARKER-91c2"}

@@ -32,10 +32,6 @@ KEYS = 10
 # --------------------------------------------------------------------------- worker processes
 
 
-def _call_lines(path) -> int:
-    return len(path.read_text().splitlines()) if path.exists() else 0
-
-
 def _run_pair(pg, tmp_path, key, variants, prefix):
     log = tmp_path / "calls.log"
     results = run_workers(
@@ -56,7 +52,7 @@ def test_two_processes_sending_the_same_keys_make_exactly_one_provider_call_per_
     results, calls = _run_pair(pg, tmp_path, key, ["x", "x"], "dup")
     a, b = results[0]["results"], results[1]["results"]
     assert len(a) == len(b) == KEYS
-    for i, pair in enumerate(zip(a, b)):
+    for i, pair in enumerate(zip(a, b, strict=True)):
         assert Counter(p.startswith("ran:") for p in pair) == {True: 1, False: 1}, (i, pair)
         assert "ran:succeeded" in pair
         other = next(p for p in pair if not p.startswith("ran:"))
@@ -79,7 +75,8 @@ def test_two_processes_sending_different_payloads_for_one_key_get_one_success_an
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     results, calls = _run_pair(pg, tmp_path, key, ["x", "y"], "diff")
     a, b = results[0]["results"], results[1]["results"]
-    for i, pair in enumerate(zip(a, b)):
+    assert len(a) == len(b) == KEYS
+    for i, pair in enumerate(zip(a, b, strict=True)):
         # The only acceptable outcome: one success and one idempotency_key_reused.
         # request_in_progress (or a replay) here would mean the hash was not compared first.
         assert sorted(pair) == ["ran:succeeded", "reused"], (i, pair)
@@ -168,8 +165,12 @@ def test_the_same_request_sent_to_two_gateway_processes_at_once_makes_one_provid
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(send, url) for url in gateways.urls]
             # One request reaches the provider and blocks; the other is answered at once.
-            gateways.wait_until("one provider call", lambda: gateways.calls() > before)
-            gateways.wait_until("the duplicate's answer", lambda: any(f.done() for f in futures))
+            gateways.wait_until(
+                "one provider call", lambda before=before: gateways.calls() > before
+            )
+            gateways.wait_until(
+                "the duplicate's answer", lambda futures=futures: any(f.done() for f in futures)
+            )
             gateways.release.write_text("go")
             responses = [f.result(timeout=STEP_SECONDS) for f in futures]
         assert sorted(r.status_code for r in responses) == [200, 409], [r.status_code for r in responses]

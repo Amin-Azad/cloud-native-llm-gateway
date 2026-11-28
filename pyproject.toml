@@ -26,10 +26,19 @@ dependencies = [
 dev = [
     "httpx==0.28.1",
     "pytest==9.2.0",
+    "ruff==0.17.5",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# Minimal rule set: syntax and semantic errors (E4, E7, E9), pyflakes (F), bugbear (B).
+# No style or formatting rules. Same configuration locally and in CI: `ruff check .`
+select = ["E4", "E7", "E9", "F", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

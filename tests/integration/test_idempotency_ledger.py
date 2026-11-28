@@ -37,7 +37,6 @@ from tests.integration.ledger_support import (
     run_with_ledger,
     seed_keyed_request,
     seed_period,
-    wait_event,
 )
 
 LIMIT = CONFIG_LIMIT_MICRO_USD[RETAIL_TENANT]

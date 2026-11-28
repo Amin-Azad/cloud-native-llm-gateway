@@ -331,7 +331,7 @@ def test_a_reported_cost_that_does_not_fit_beside_the_counter_books_the_estimate
             res, "adapter_invalid_result", ReportedUsage(3, 10**9, "output_cap")  # R = 1.5e9
         )
 
-    st = run_with_ledger(pg, lambda l, p: go(l, res))
+    st = run_with_ledger(pg, lambda ledger, p: go(ledger, res))
     assert st.confirmed and st.state == "unknown" and st.uncertain_micro_usd == 10  # E, not R
     row = request_row(pg, res.request_id)
     assert row["uncertain_micro_usd"] == 10 and row["cost_anomaly"] is True
@@ -384,7 +384,7 @@ def test_release_never_needs_room_in_the_other_counters(pg, insert_key):
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     res = reserve_one(pg, key)
     set_counter(pg, "uncertain_micro_usd", BIGINT_MAX)
-    st = run_with_ledger(pg, lambda l, p: l.release(res, "mock_failed"))
+    st = run_with_ledger(pg, lambda ledger, p: ledger.release(res, "mock_failed"))
     assert (st.state, st.confirmed) == ("released", True)
     assert counters(pg, RETAIL_TENANT)["reserved"] == 0
 
