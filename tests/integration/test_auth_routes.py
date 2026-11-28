@@ -65,7 +65,8 @@ def test_max_output_tokens_defaults_to_256_and_is_bounded(gateway, insert_key):
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     gateway.client.post(URL, json=GOOD_BODY, headers=bearer(key))
     gateway.client.post(URL, json={**GOOD_BODY, "max_output_tokens": 32768}, headers=bearer(key))
-    assert [c.max_output_tokens for c in gateway.spy.calls] == [256, 32768]
+    # 32768 is a valid request value; the effective cap is clamped to the tenant's 300.
+    assert [c.max_output_tokens for c in gateway.spy.calls] == [256, 300]
     for bad in (0, -1, 32769, None, "5", 1.5):
         resp = gateway.client.post(
             URL, json={**GOOD_BODY, "max_output_tokens": bad}, headers=bearer(key)

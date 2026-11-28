@@ -27,9 +27,17 @@ Reason = Literal[
     "timeout",  # the adapter's own timeout fired
     "adapter_timeout",  # set by the orchestrator: the adapter overran timeout + grace
     "adapter_exception",  # set by the orchestrator: the adapter raised
-    "adapter_invalid_result",  # set by the orchestrator: malformed ProviderResult
+    "adapter_invalid_result",  # set by the orchestrator: malformed or over-bound ProviderResult
+    "cancelled",  # set by the orchestrator: the request was cancelled during the call
 ]
 REASONS: frozenset[str] = frozenset(get_args(Reason))
+
+# The reasons for which a `FAILED` result means "the provider definitively did NOT bill", so
+# the gateway may release the reservation. Anything else on a `FAILED` result (a missing
+# reason, "timeout", an unrecognized value) is treated as `unknown` and the reservation is
+# kept. A new adapter must add a reason here ONLY after establishing, for that specific error,
+# that the provider does not bill it; being in `Reason` above is not enough.
+NON_BILLABLE_REASONS: frozenset[str] = frozenset({"mock_failed"})
 
 
 @dataclass(frozen=True, slots=True)

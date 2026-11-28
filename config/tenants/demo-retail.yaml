@@ -9,7 +9,7 @@ applications:
     description: Example consumer in examples/product-description/
 allowed_models: [mock-small, mock-large]
 monthly_budget_usd: "5.00"         # string on purpose: parsed as Decimal, stored as micro-USD
-max_input_chars: 4000              # larger input is rejected before any budget reservation
+max_input_bytes: 4000              # UTF-8 bytes of `input`; larger is rejected before reserving
 max_output_tokens: 300
 data_classification: synthetic-only
 

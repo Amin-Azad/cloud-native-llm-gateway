@@ -58,7 +58,14 @@ adapter classifies the outcome itself, because only it knows when a failure happ
   non-billable. An HTTP 4xx status alone is not proof.
 - `unknown`: anything ambiguous (timeout, connection reset after sending, 5xx after the
   request was accepted).
-When in doubt, an adapter must return `unknown`, never `failed`. The mock adapter is
+When in doubt, an adapter must return `unknown`, never `failed`. The gateway enforces this
+at its boundary: a `failed` result releases the reservation only if its `reason` is in the
+closed list `NON_BILLABLE_REASONS` (`providers/base.py`, today only the mock's `mock_failed`).
+A `failed` with any other reason, none, or a value outside the closed set is treated as
+`unknown` with reason `adapter_invalid_result`, logged as `provider_result_invalid` with the
+field name `reason` and never its value, and keeps its reservation. A future adapter must
+establish, for each specific error, that the provider does not bill it before adding that
+reason to the list; a reason existing in the closed set is not enough. The mock adapter is
 deterministic: output and token counts are derived from the input, and success / failed /
 timeout / unknown are selected by a gateway setting or by a test fixture. The mock adapter
 never reads the prompt to choose a behaviour. Adding a provider means adding one adapter and a

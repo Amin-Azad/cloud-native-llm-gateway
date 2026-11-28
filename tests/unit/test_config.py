@@ -118,6 +118,23 @@ def test_unknown_model_reference_rejected(cfg):
     assert MARKER.lower() not in message
 
 
+def test_the_input_limit_is_in_bytes_and_the_old_character_key_is_refused(cfg):
+    assert load_config(cfg).tenants["demo-docs"].max_input_bytes == 8000
+    # A config still using the old name must not start (it would silently lose its limit).
+    edit(cfg / "tenants" / "demo-docs.yaml", "max_input_bytes:", "max_input_chars:")
+    expect_error(
+        cfg,
+        "tenants/demo-docs.yaml: max_input_chars: Extra inputs are not permitted",
+        "tenants/demo-docs.yaml: max_input_bytes: Field required",
+    )
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "1000001", "4000.5", '"4000"'])
+def test_the_input_byte_limit_must_be_a_bounded_integer(cfg, bad):
+    edit(cfg / "tenants" / "demo-docs.yaml", "max_input_bytes: 8000", f"max_input_bytes: {bad}")
+    expect_error(cfg, "tenants/demo-docs.yaml: max_input_bytes")
+
+
 def test_unknown_field_rejected(cfg):
     edit(cfg / "tenants" / "demo-docs.yaml", "cache: none", f"cache: none\nsurprise: {MARKER}")
     message = expect_error(cfg, "tenants/demo-docs.yaml: surprise: Extra inputs are not permitted")

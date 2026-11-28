@@ -25,17 +25,30 @@ Config strings are parsed as `Decimal` and converted exactly; floats are never u
   serializes spending for one tenant and period.
 - `requests`, PK `id` (UUID). Columns: `tenant_id`, `app_id`, `key_id`
   (FK → `api_keys`), `model`, `provider`, `pricing_version`, the two per-1k prices used,
-  `budget_period`, `state`, `estimated_micro_usd`, `settled_micro_usd`, `input_tokens`,
-  `output_tokens`, `cost_anomaly` (bool), `worker_id`, `idempotency_key`, `payload_hash`,
-  `error_code`, `created_at`, `finished_at`.
+  `budget_period`, `max_output_tokens` (the effective cap), `input_bytes`, `state`,
+  `estimated_micro_usd`, `worker_id`, `error_code`, `created_at`, `finished_at`, and the
+  amounts below, which are kept apart on purpose:
+  - **settled** (state `settled` only): `settled_micro_usd`, `input_tokens`, `output_tokens`;
+  - **uncertain** (state `unknown` only): `uncertain_micro_usd`, the amount booked into the
+    `uncertain` counter;
+  - **reported** (over-bound `unknown` only; untrusted evidence): `reported_input_tokens`,
+    `reported_output_tokens`, `reported_cost_micro_usd`, `usage_breach`
+    (`output_cap` | `input_bound` | `both` | `estimate_exceeded`) and `cost_anomaly` (bool).
   - `FK (tenant_id, budget_period) → budget_periods`.
-  - `UNIQUE (tenant_id, idempotency_key)`; NULL keys don't conflict.
+  - `idempotency_key` / `payload_hash` and `UNIQUE (tenant_id, idempotency_key)` are added by
+    the idempotency migration (Prompt 1.6), not by the ledger migration. NULL keys won't
+    conflict; key length ≤ 128; `payload_hash` is 64 hex characters and required when a key
+    is set.
   - `CHECK state IN ('reserved','settled','released','unknown')`.
   - All money and token columns `CHECK (≥ 0)`.
-  - Per-state `CHECK`s: `settled` requires `settled_micro_usd` and `finished_at`;
-    `reserved` requires both to be NULL.
-  - Key length ≤ 128. `payload_hash` is 64 hex characters and is required when a key is
-    set.
+  - One per-state `CHECK` fixes the shape of every state, so a half-written transition cannot
+    exist: `reserved` has no settled, uncertain, token, reported or `finished_at` value;
+    `settled` has settled amount, tokens and `finished_at`, and no uncertain amount;
+    `released` has `finished_at` and nothing else; `unknown` has `uncertain_micro_usd ≥
+    estimated_micro_usd` and `finished_at`. Reported usage requires a recorded breach.
+  - **Counter invariant** (checked after every integration test): per tenant and period,
+    `reserved` = Σ `estimated` of `reserved` rows, `settled` = Σ `settled_micro_usd` of
+    `settled` rows, `uncertain` = Σ `uncertain_micro_usd` of `unknown` rows.
 - `api_keys`: see ADR 0001.
 
 There are no prompt or response columns. Prices are copied onto the row, so settlement uses
@@ -55,7 +68,7 @@ Every computed amount is checked against the `bigint` range before it is written
 | `reserved` | Reservation committed; call in flight, or the worker died | `reserved` (estimate) | `settled`, `released`, `unknown` |
 | `settled` | Provider succeeded; real cost known | `settled` (actual) | final |
 | `released` | Provider shown not to have billed | nothing | final |
-| `unknown` | Outcome ambiguous; may have been billed | `uncertain` (estimate) | only by an operator after checking provider records (not in R1) |
+| `unknown` | Outcome ambiguous; may have been billed | `uncertain`: the estimate, or the reported cost if that is larger (see "Over-bound usage") | only by an operator after checking provider records (not in R1) |
 
 Available = `budget_limit` − reserved − settled − uncertain. A request is admitted only if
 its estimate fits. **Every state transition and its counter update happen in one
@@ -76,15 +89,19 @@ period.
 - Output tokens = min(request cap, tenant limit, model limit). The provider is called with
   that cap.
 - Input tokens = the UTF-8 byte length of the input.
-- Cost = ⌈tokens × price_per_1k ÷ 1000⌉ per component, in integer arithmetic.
+- Cost = ⌈tokens × price_per_1k ÷ 1000⌉ per component, in integer arithmetic, then the two
+  components are added. **The same rule prices the settlement** (actual tokens, the
+  reservation's stored prices). Rounding up on both sides means rounding never undercharges,
+  and because the rule is monotonic, usage within the bounds can never cost more than the
+  estimate.
 - **R1 (mock):** the mock's token accounting is defined so that input tokens ≤ byte length
   and output tokens ≤ cap. Actual cost therefore can never exceed the reservation, and a
   test enforces this.
 - **Not a universal bound.** Real providers add message and format overhead, use their own
   tokenizers, and have their own billing rules. R2 revisits the estimate per provider.
-- **If actual cost exceeds the reservation anyway**, settle records the true cost, sets
-  `cost_anomaly = true` and logs it. The counters then reflect real spend, which can exceed
-  the limit. Every further request is rejected because nothing fits.
+- **If a provider reports usage above a bound**, the result is not trusted and is not
+  settled as an ordinary success: see "Over-bound usage" below. (This replaces the earlier
+  rule "settle records the true cost and sets `cost_anomaly`".)
 
 **Guarantee, qualified:** admission never lets reserved + settled + uncertain exceed the
 limit, **provided actual usage stays within the estimate**. This holds by construction in
@@ -92,12 +109,19 @@ R1. With real providers, any overspend is limited to the estimation error of req
 already in flight. It is flagged, and no new request is admitted after it.
 
 ### Flow
-1. **Validate** (no DB writes): auth, model allowlist, `max_input_chars`, output cap.
-   Oversized input → 413 before any reservation.
+1. **Validate** (no DB writes): auth, model allowlist, `max_input_bytes`, output cap.
+   `max_input_bytes` limits the **UTF-8 byte length** of `input` (renamed from
+   `max_input_chars`: the estimate prices one input token per byte, so the byte count is the
+   quantity that matters). Oversized input → 413 before any reservation. The raw body is
+   read in chunks after authentication and refused as soon as it exceeds
+   6 × `max_input_bytes` + 16 KiB (JSON escaping can make one input byte six body bytes), so
+   a missing or false `Content-Length` cannot make the gateway buffer an unbounded body.
 2. **Reserve** (transaction 1): upsert and `SELECT … FOR UPDATE` the
    `(tenant, current period)` row, then check the limit (see "Budget limit consistency").
-   `INSERT` into `requests` with `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`.
-   On conflict, roll back and go to Idempotency below. If the estimate doesn't fit, roll back
+   `INSERT` into `requests`. **Until the idempotency migration (Prompt 1.6) the `INSERT`
+   has no conflict clause**, because the table has no idempotency columns yet; 1.6 adds
+   `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`, and on conflict the transaction
+   rolls back and the flow goes to Idempotency below. If the estimate doesn't fit, roll back
    → 402 `budget_exceeded`. Otherwise `reserved += estimate`. **COMMIT.**
 3. **Call the provider** once, with a timeout and no transaction or pooled connection held.
 4. **Settle** (transaction 2): lock the period row from the request's stored
@@ -175,13 +199,87 @@ still alive, its later settle finds `state ≠ 'reserved'`, changes nothing, and
 
 ### Database roles
 - `llm_gateway_migrator` owns the schema.
-- `llm_gateway_app` (runtime) has `SELECT/INSERT/UPDATE` on `requests` and `budget_periods`
-  and `SELECT` on `api_keys`. It has no `DELETE` and no DDL.
-- `llm_gateway_admin` is used by the key and crash-recovery admin commands.
+- `llm_gateway_app` (runtime) has `SELECT` and `INSERT` on `requests` and `budget_periods`
+  and `SELECT` on `api_keys`. **`UPDATE` is granted per column, only on the columns a
+  transition changes**: on `budget_periods` the three counters; on `requests` `state`, the
+  settled / uncertain / reported amounts, `usage_breach`, `cost_anomaly`, `error_code` and
+  `finished_at`. A bug (or an attacker with the runtime credential) therefore cannot change a
+  request's tenant, prices, estimate or period, or a period's limit. It has no `DELETE`,
+  `TRUNCATE` or DDL.
+- The create-key admin command connects as `llm_gateway_migrator` (the only role that may
+  `INSERT` into `api_keys`; it checks the role on connect). No separate admin role exists. The
+  crash-recovery command is not built yet, so it has no role assigned; deciding which role it
+  uses is part of building it.
+
+## Implementation notes (R1, Prompt 1.5)
+
+**Over-bound usage.** A provider `success` whose usage exceeds a bound is `unknown` (ADR
+0001): no output, never `failed`, no retry, 504, `error_code = adapter_invalid_result`. The
+reported token counts, the exceeded bound and the cost they imply are stored on the row, not
+only in logs (logs rotate; they are not a financial record).
+- **Booking:** `uncertain += max(estimate, reported cost)`, and `reserved -= estimate`. The
+  reported cost is computed with the row's stored prices and the rounding rule above. If it
+  exceeds the estimate, `cost_anomaly` is set. Reported usage is untrusted, but under-booking
+  an unverified charge is the worse error, so the larger amount is held until reconciled.
+- **Accepted consequence, by design:** a buggy or hostile adapter can make a tenant's counters
+  exceed its limit (the overspend is real spend that was reported) and so block that tenant
+  early. The limit's guarantee is the qualified one above.
+- **Overflow (bigint):** a count that does not fit is stored as NULL, a cost that cannot be
+  computed in bigint is NULL, and the breach is still recorded. Then the **estimate** is
+  booked (the original reservation is preserved, never discarded) and `cost_anomaly` is set.
+  The same applies if the reported cost fits but would overflow the `uncertain` counter.
+- **Fail closed for the tenant:** a period holding an `unknown` row whose reported cost is
+  NULL or larger than what was booked has unquantified spend. Reserve refuses every new
+  request for that tenant and period (402 `budget_exceeded`, no provider call) until an
+  operator reconciles; other tenants are unaffected, and the next month starts clean. A
+  reported cost that fits and exceeds the limit blocks the tenant through the counters
+  (available < 0).
+- **Cannot be booked at all** (the counter itself would overflow, or the row is not in the
+  state it should be): the transition is not written. The request stays `reserved`, counted,
+  and the API reports `cost.state = "unconfirmed"`. Nothing is released.
+- **Reconciliation (R3):** `SELECT … WHERE cost_anomaly` lists every row whose real charge may
+  exceed what was booked; each is compared with the provider's own usage records by an
+  operator. Automated reconciliation is not built.
+
+**Cancellation.** `asyncio.CancelledError` is never swallowed.
+- *During the provider call:* the reservation moves to `unknown` (`error_code = cancelled`;
+  the provider may already have billed) by a separate task, awaited under `asyncio.shield`
+  and a 5 s bound, then the cancellation continues. Because the write runs in its own task
+  with its own pooled connection, a second cancellation of the request cannot interrupt it.
+- *While settling* (the provider already answered): the settlement is shielded the same way
+  and completes with its true outcome; recording `unknown` there would be wrong.
+- *During reserve:* the provider is never called; a reservation that did commit stays
+  `reserved` (counted) like any ambiguous reserve commit.
+- All such tasks are held in a set on `app.state`, not a module global. The lifespan waits for
+  them (default 10 s, `LLMGW_SHUTDOWN_DRAIN_SECONDS`) before closing the pool. A write that
+  cannot finish (database gone, drain expired) leaves the row `reserved`: counted, never
+  refunded, resolved by crash recovery.
+- With plain uvicorn, a client disconnect on this non-streaming route does not by itself
+  cancel the handler; cancellation here comes mainly from shutdown or an outer timeout. The
+  tests cancel the request task directly. Behaviour on a real client disconnect is not tested.
+
+**Lock order** is the period row, then the request row, in reserve, settle, release and
+unknown. Reserve only inserts its own new request row, so it cannot deadlock against a
+settle. A test holds the period lock in another session and proves a transition waits on
+the period without yet holding its request row; a stress test runs reserve/settle/release/
+unknown from two processes against one tenant and expects no deadlock and consistent counters.
+
+**Pricing snapshot.** Everything a request is priced with is recorded on its row at
+reservation time: `pricing_version`, both per-1k prices, the effective output cap and the
+input byte count. Settlement calculations read those stored values, under the row lock, and
+the `pricing_version` the API reports comes from the row too. Neither ever reads the current
+configuration, so a config reload, a price change or a rolling deploy between reserve and
+settle cannot re-price or relabel a request. The runtime role cannot `UPDATE` these columns
+(column-level grants), and tests settle a row whose stored version differs from both the
+configuration and the in-memory reservation.
+
+**`/v1/usage`** reads one tenant (taken from the key) in one statement, so its numbers come
+from one snapshot.
 
 ## Alternatives considered
 | Option | Why not |
 | --- | --- |
+| Book only the estimate for over-bound usage and reconcile the excess later | Leaves real, reported spend outside every counter; the tenant could keep spending |
 | One transaction around the provider call | Holds a connection and a row lock for seconds; a slow provider exhausts the pool and blocks the tenant |
 | `SERIALIZABLE` + retry instead of a row lock | Correct, but retries under contention are noisier and harder to reason about than one `FOR UPDATE` row per tenant |
 | `SUM()` over `requests` at reserve time | Still needs a lock, and grows with history; counters + invariant test are cheaper |
@@ -201,6 +299,14 @@ still alive, its later settle finds `state ≠ 'reserved'`, changes nothing, and
   rejected early. Stale reservations need an operator.
 - Bad / trade-off: changing a budget mid-period means rejected requests until the next
   period.
+- Bad / trade-off: over-bound usage from a buggy adapter can push a tenant's counters past
+  its limit and block it early, until the period ends or an operator reconciles. Chosen on
+  purpose over under-booking.
+- Bad / trade-off: a request cancelled during the provider call is recorded `unknown` (it may
+  have billed), so its estimate stays charged as uncertain even if the provider never ran.
+- Bad / trade-off: the reserve rejects with 402 (not a distinct code) when a period has
+  unquantified over-bound spend. Operators tell the cases apart by the `reserve_rejected`
+  log event.
 - Follow-up work: per-provider estimates (R2), reconciliation of `unknown` rows (R3), HMAC
   before sensitive data, key expiry (backlog).
 
@@ -234,7 +340,14 @@ counter invariant (each counter = sum of its rows) is checked after every test.
 - **Concurrency:** at least two gateway processes, 50 parallel requests for a tenant whose
   budget covers about 10 → reserved + settled + uncertain ≤ limit, while a second tenant
   succeeds.
-- **Roles:** the runtime role cannot `DELETE` or alter tables.
+- **Roles:** the runtime role cannot `DELETE`, `TRUNCATE` or alter tables, and can `UPDATE`
+  only the listed columns (checked with `has_column_privilege`, plus real refused statements).
+- **Prompt 1.5 additions:** over-bound counts stored on the row and booked as
+  `max(estimate, reported)`; bigint overflow of counts, costs and counters; cancellation during
+  the call, during settle and during reserve, including a second cancel and a failed write;
+  lock order proven with a held period lock; concurrent settle and a settle/unknown race from
+  two processes; reserve/settle cycles from two processes; body cap enforced while reading
+  (chunked, no or false `Content-Length`); the byte limit (not characters) for `input`.
 
 Unit tests (no DB): estimate rounding, Decimal → micro-USD conversion and range checks,
 canonical payload hashing with defaults, and a property test that mock usage is always ≤ the

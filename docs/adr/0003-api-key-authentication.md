@@ -22,7 +22,8 @@ a malformed key. The `api_keys` table repeats the `key_id` format as a CHECK con
 accepts only `$argon2id$` hashes, so a bad row cannot be stored by mistake.
 
 **Order of checks for `POST /v1/generate`.** Authenticate, then check the content type, then
-parse and validate the body, then check the model allowlist, then call the handler.
+read the body (with a size cap, see below), parse and validate it, then check the model
+allowlist, then call the handler.
 FastAPI decodes a request body before it runs dependencies, so a dependency-based check would
 answer unauthenticated malformed JSON with 422. The route therefore takes the raw `Request`
 and authenticates first. An unauthenticated caller never gets their body parsed, and learns
@@ -71,10 +72,17 @@ no such initdb step, so the role's `search_path` is not guaranteed. No query, mi
 command or test relies on it. A test runs the real auth query with `search_path` forced to
 `public`, and the admin tool's tests run it the same way.
 
-**The raw body is read without a size cap after authentication.** The `input_too_large` (413)
-limit from `docs/api/v1.md` is not implemented yet and belongs to a later prompt. Until then,
-an authenticated caller can send a large body. Unauthenticated callers cannot: their body is
-never read.
+**The raw body is read after authentication, in chunks, with a cap (Prompt 1.5).** This
+replaces the earlier "no size cap yet" limitation. The order is now: authenticate, content
+type, capped body read (413 `input_too_large`), parse and validate (422), model allowlist
+(403), the input's UTF-8 byte limit (413). The cap is derived from the authenticated tenant's
+`max_input_bytes` (6 × that plus 16 KiB, because JSON escaping can turn one input byte into six
+body bytes). A `Content-Length` above the cap is refused without reading; otherwise the bytes
+actually received are counted and the read is abandoned as soon as the cap is crossed, so a
+chunked body or a false `Content-Length` cannot make the gateway buffer an unbounded body.
+Unauthenticated callers still cannot make it read anything: their body is never read. Not
+covered: the HTTP server's own header and connection limits, and slow-body (slowloris)
+clients; those belong to the deployment (R2).
 
 **The route sweep uses OpenAPI.** Routes are discovered from `/openapi.json`, because in this
 FastAPI version `include_router()` does not put plain routes in `app.routes`. A route declared
@@ -104,10 +112,10 @@ Revocation is an operator UPDATE as the migration role; there is no revoke comma
 - Bad / trade-off: key-existence timing is reduced, not removed. Argon2 verification time per
   request is not measured yet (ADR 0001).
 - Bad / trade-off: the semaphore is per process and can be exceeded briefly by cancellations.
-- Bad / trade-off: no body size cap yet after auth; no revoke command; the route sweep misses
-  routes hidden from OpenAPI.
-- Follow-up work: the 413 `input_too_large` limit; a revoke command; measuring Argon2 latency
-  and, only if needed, a verified-key cache (backlog).
+- Bad / trade-off: no revoke command; the route sweep misses routes hidden from OpenAPI; no
+  slow-body protection in the app.
+- Follow-up work: a revoke command; measuring Argon2 latency and, only if needed, a
+  verified-key cache (backlog).
 
 ## How this is tested
 - Unit (no database): key parsing for every malformed shape; Argon2 round-trip; an unknown

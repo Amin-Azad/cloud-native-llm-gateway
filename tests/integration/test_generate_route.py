@@ -1,7 +1,7 @@
-"""POST /v1/generate through the provider interface, on real PostgreSQL (keys live there).
+"""POST /v1/generate through the provider interface and the ledger, on real PostgreSQL.
 
-Only fields docs/api/v1.md defines are returned. `cost` and `replayed` need the ledger and
-are absent until it lands.
+Only fields docs/api/v1.md defines are returned. The ledger-specific behaviour (budgets,
+states, cancellation, overflow...) is covered in test_ledger_flow.py.
 """
 
 from __future__ import annotations
@@ -22,24 +22,39 @@ def auth(key) -> dict[str, str]:
     return {"Authorization": f"Bearer {key.key}"}
 
 
+FIELDS = {
+    "request_id",
+    "model",
+    "outcome",
+    "output",
+    "max_output_tokens",
+    "usage",
+    "cost",
+    "replayed",
+    "created_at",
+}
+
+
+def assert_error_with_ledger_fields(body: dict, outcome: str, cost_state: str) -> None:
+    """An error that reached the ledger carries `error` plus the generate fields (v1.md)."""
+    assert set(body) == FIELDS | {"error"}
+    assert body["outcome"] == outcome and body["cost"]["state"] == cost_state
+    assert body["output"] is None and body["usage"] is None and body["replayed"] is False
+
+
 def test_success_returns_exactly_the_documented_fields(gateway, insert_key):
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     resp = gateway.client.post(URL, json=BODY, headers=auth(key))
     assert resp.status_code == 200
     data = resp.json()
-    assert set(data) == {
-        "request_id",
-        "model",
-        "outcome",
-        "output",
-        "max_output_tokens",
-        "usage",
-        "created_at",
-    }
+    assert set(data) == FIELDS
+    assert data["replayed"] is False
+    assert data["cost"]["state"] == "settled"
+    assert data["cost"]["pricing_version"] == "mock-2026-11"
     assert uuid.UUID(data["request_id"])
     assert data["model"] == "mock-small"
     assert data["outcome"] == "succeeded"
-    assert data["max_output_tokens"] == 256  # the v1 default; no clamping yet
+    assert data["max_output_tokens"] == 256  # the v1 default (below the tenant's 300)
     assert isinstance(data["output"], str) and data["output"]
     assert set(data["usage"]) == {"input_tokens", "output_tokens"}
     assert data["usage"]["output_tokens"] == len(data["output"].split()) <= 256
@@ -69,7 +84,7 @@ def test_a_failed_provider_is_502_provider_error_and_called_once(make_gateway, i
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     resp = gateway.client.post(URL, json=BODY, headers=auth(key))
     assert resp.status_code == 502
-    assert set(resp.json()) == {"error"}
+    assert_error_with_ledger_fields(resp.json(), "failed", "released")
     assert resp.json()["error"]["code"] == "provider_error"
     assert len(gateway.spy.calls) == 1  # no automatic retry
 
@@ -82,7 +97,7 @@ def test_an_ambiguous_provider_is_504_outcome_unknown_and_called_once(
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     resp = gateway.client.post(URL, json=BODY, headers=auth(key))
     assert resp.status_code == 504
-    assert set(resp.json()) == {"error"}
+    assert_error_with_ledger_fields(resp.json(), "unknown", "unknown")
     assert resp.json()["error"]["code"] == "outcome_unknown"
     assert len(gateway.spy.calls) == 1  # no automatic retry of an ambiguous billable call
 
@@ -105,7 +120,7 @@ def test_a_malformed_provider_result_is_504_outcome_unknown_and_called_once(
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     resp = gateway.client.post(URL, json=BODY, headers=auth(key))
     assert resp.status_code == 504
-    assert set(resp.json()) == {"error"}
+    assert_error_with_ledger_fields(resp.json(), "unknown", "unknown")
     assert resp.json()["error"]["code"] == "outcome_unknown"
     assert len(gateway.spy.calls) == 1
 
@@ -125,7 +140,7 @@ def test_over_bound_usage_is_504_outcome_unknown_with_no_output(
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     resp = gateway.client.post(URL, json={**BODY, "max_output_tokens": 1}, headers=auth(key))
     assert resp.status_code == 504
-    assert set(resp.json()) == {"error"}  # no output, no usage
+    assert_error_with_ledger_fields(resp.json(), "unknown", "unknown")  # no output, no usage
     assert resp.json()["error"]["code"] == "outcome_unknown"
     assert "tok1" not in resp.text
     assert len(gateway.spy.calls) == 1  # no retry

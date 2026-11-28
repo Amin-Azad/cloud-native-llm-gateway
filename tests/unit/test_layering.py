@@ -86,7 +86,7 @@ def check(files: list[Path], forbidden: list[str]) -> list[str]:
 def test_the_rules_are_not_vacuous():
     assert files_under("providers"), "no provider files found"
     assert files_under("api"), "no api files found"
-    # No ledger yet (it lands in 1.5): the ledger rule passes trivially until then.
+    assert files_under("ledger"), "no ledger files found"
 
 
 def test_providers_import_no_other_gateway_layer():

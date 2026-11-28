@@ -1,15 +1,23 @@
-"""Orchestration of one POST /v1/generate request.
+"""Orchestration of one POST /v1/generate request: reserve -> call -> settle (ADR 0002).
 
-This is the only module that will use both the ledger and the providers (ADR 0001). Today it
-only calls the provider: no ledger, no idempotency, no clamping yet.
+This is the only module that uses both the ledger and the providers (ADR 0001). It returns a
+domain result and knows nothing about HTTP; the API layer maps outcomes to status codes.
 
-It returns a domain result and knows nothing about HTTP; the API layer maps outcomes to
-status codes. Safety net around the adapter: an adapter that raises or hangs is treated as
-`unknown`, never `failed`, because the call may have been sent and billed. Only `Exception`
-is caught. `asyncio.CancelledError` (client disconnect, shutdown) is a BaseException and
-propagates, so it is never turned into a response.
+Flow, with no database transaction or pooled connection held during the provider call:
+    clamp the output cap -> estimate -> ledger.reserve (committed) -> provider (once, no retry)
+    -> ledger.settle / release / mark_unknown (a new transaction).
+Ledger errors raised by `reserve` (BudgetExceeded, BudgetConfigMismatch, LedgerUnavailable)
+propagate: in every one of those cases the provider was not called.
 
-The provider is called at most once per request. There is no retry.
+Safety net around the adapter: an adapter that raises or hangs is treated as `unknown`, never
+`failed`, because the call may have been sent and billed. Only `Exception` is caught there.
+
+Cancellation (client disconnect, shutdown): `asyncio.CancelledError` is never swallowed. If it
+arrives while the provider call is in flight, the reservation is moved to `unknown` first, by
+a separate task that is shielded from the cancellation and tracked in `pending` so shutdown
+can drain it; then the cancellation continues. If it arrives while settling, the settlement
+(whose outcome is known) is shielded and completes. If the write itself cannot complete, the
+row stays `reserved`: counted, never refunded.
 """
 
 from __future__ import annotations
@@ -18,19 +26,38 @@ import asyncio
 import enum
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 
 import structlog
 
 from llm_gateway.auth import Principal
 from llm_gateway.config import ConfigError, GatewayConfig
-from llm_gateway.providers import REASONS, Outcome, Provider, ProviderRequest, ProviderResult
+from llm_gateway.ledger import (
+    Breach,
+    Ledger,
+    ReportedUsage,
+    Reservation,
+    ReserveCommand,
+    Settlement,
+    estimate_micro_usd,
+)
+from llm_gateway.providers import (
+    NON_BILLABLE_REASONS,
+    REASONS,
+    Outcome,
+    Provider,
+    ProviderRequest,
+    ProviderResult,
+)
 
 log = structlog.get_logger("llm_gateway.generate")
 
 DEFAULT_GRACE_SECONDS = 0.5
+# Upper bound on how long a cancelled request waits for its `unknown` write before letting
+# the cancellation continue. The write itself keeps running in its own task.
+CANCEL_WRITE_TIMEOUT_SECONDS = 5.0
 
 
 def _is_count(value: object) -> bool:
@@ -47,6 +74,13 @@ def malformed_fields(result: object) -> list[str]:
         return ["result"]
     if not isinstance(result.outcome, Outcome):
         return ["outcome"]
+    if result.outcome is Outcome.FAILED:
+        # A refund needs positive evidence: only a reason the contract lists as definitively
+        # non-billable may release. Anything else (none, "timeout", an unrecognized or
+        # unhashable value) is ambiguous and the caller turns it into `unknown`. isinstance
+        # first: an adapter-supplied list or dict would make the set lookup raise.
+        recognized = isinstance(result.reason, str) and result.reason in NON_BILLABLE_REASONS
+        return [] if recognized else ["reason"]
     if result.outcome is not Outcome.SUCCESS:
         return []
     bad = []
@@ -77,7 +111,20 @@ class GenerateCommand:
     principal: Principal
     model: str  # an alias already checked against the tenant's allowlist
     input: str
-    max_output_tokens: int
+    max_output_tokens: int  # as requested; the effective cap is computed here
+
+
+@dataclass(frozen=True, slots=True)
+class CostInfo:
+    """`state` is a ledger state or the API-only `unconfirmed`. Amounts are None only when
+    unconfirmed (the final write could not be confirmed)."""
+
+    state: str
+    estimated_micro_usd: int
+    settled_micro_usd: int | None
+    uncertain_micro_usd: int | None
+    pricing_version: str
+    budget_period: str  # YYYY-MM
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,8 +132,9 @@ class GenerateResult:
     outcome: GenerateOutcome
     request_id: str
     model: str
-    max_output_tokens: int
+    max_output_tokens: int  # the effective cap
     created_at: datetime
+    cost: CostInfo
     output: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -98,6 +146,10 @@ class GenerateService:
         config: GatewayConfig,
         providers: Mapping[str, Provider],
         timeout_seconds: float,
+        *,
+        ledger: Ledger,
+        worker_id: str,
+        pending: set[asyncio.Task],
         grace_seconds: float = DEFAULT_GRACE_SECONDS,
     ) -> None:
         missing = sorted({m.provider for m in config.models.values()} - set(providers))
@@ -107,27 +159,71 @@ class GenerateService:
         self._providers = providers
         self._timeout = timeout_seconds
         self._grace = grace_seconds
+        self._ledger = ledger
+        self._worker_id = worker_id
+        self._pending = pending  # ledger writes that must outlive their request (app.state)
 
     async def run(self, command: GenerateCommand) -> GenerateResult:
         spec = self._config.models[command.model]
+        tenant = self._config.tenants[command.principal.tenant_id]
+        # Effective cap (docs/api/v1.md): never more than the tenant or the model allows.
+        cap = min(command.max_output_tokens, tenant.max_output_tokens, spec.max_output_tokens)
+        input_bytes = len(command.input.encode("utf-8"))
         request_id = str(uuid.uuid4())
-        created_at = datetime.now(timezone.utc)
+
+        # Raises BudgetExceeded / BudgetConfigMismatch / LedgerUnavailable. Returns only after
+        # the reservation is COMMITTED. Until then the provider is not reachable from here.
+        reservation = await self._ledger.reserve(
+            ReserveCommand(
+                request_id=request_id,
+                tenant_id=command.principal.tenant_id,
+                app_id=command.principal.app_id,
+                key_id=command.principal.key_id,
+                model=command.model,
+                provider=spec.provider,
+                pricing_version=self._config.pricing_version,
+                input_price_micro_usd_per_1k=spec.input_micro_usd_per_1k_tokens,
+                output_price_micro_usd_per_1k=spec.output_micro_usd_per_1k_tokens,
+                max_output_tokens=cap,
+                input_bytes=input_bytes,
+                estimated_micro_usd=estimate_micro_usd(
+                    input_bytes,
+                    cap,
+                    spec.input_micro_usd_per_1k_tokens,
+                    spec.output_micro_usd_per_1k_tokens,
+                ),
+                budget_limit_micro_usd=tenant.monthly_budget_micro_usd,
+                worker_id=self._worker_id,
+            )
+        )
+
         provider_request = ProviderRequest(
             model=command.model,  # R2: spec.provider_model (the deployment name)
             input=command.input,
-            max_output_tokens=command.max_output_tokens,
+            max_output_tokens=cap,
             timeout_seconds=self._timeout,
         )
-
         started = time.monotonic()
-        result = await self._call(self._providers[spec.provider], provider_request)
-        if result.outcome is Outcome.SUCCESS and self._usage_over_bound(
-            request_id, command, result
-        ):
-            # Usage above the bound is not trustworthy. Unknown, not failed (it may have been
-            # billed), no output returned, and no retry. The numeric evidence is in the
-            # warning events above; how to account for it is designed with the ledger.
+        try:
+            result = await self._call(self._providers[spec.provider], provider_request)
+        except asyncio.CancelledError:
+            # The provider may already have billed: record `unknown` (never refund), then let
+            # the cancellation continue.
+            await self._write_unknown_on_cancel(reservation)
+            raise
+
+        breach = (
+            self._usage_breach(request_id, cap, command, result)
+            if result.outcome is Outcome.SUCCESS
+            else None
+        )
+        if breach is not None:
+            # Usage above the bound is not trusted: unknown (it may have been billed), no
+            # output, no retry. The reported counts go on the ledger row.
+            reported = ReportedUsage(result.input_tokens, result.output_tokens, breach)
             result = ProviderResult(Outcome.UNKNOWN, reason="adapter_invalid_result")
+        else:
+            reported = None
         log.info(
             "provider_call",
             request_id=request_id,
@@ -144,23 +240,79 @@ class GenerateService:
             duration_ms=round((time.monotonic() - started) * 1000),
         )
 
-        base = {
-            "request_id": request_id,
-            "model": command.model,
-            "max_output_tokens": command.max_output_tokens,
-            "created_at": created_at,
-        }
+        error_code = loggable_reason(result.reason)
         if result.outcome is Outcome.SUCCESS:
-            return GenerateResult(
-                GenerateOutcome.SUCCEEDED,
-                output=result.text,
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                **base,
+            outcome = GenerateOutcome.SUCCEEDED
+            settle: Awaitable[Settlement] = self._ledger.settle(
+                reservation, result.input_tokens, result.output_tokens
             )
-        if result.outcome is Outcome.FAILED:
-            return GenerateResult(GenerateOutcome.FAILED, **base)
-        return GenerateResult(GenerateOutcome.UNKNOWN, **base)
+        elif result.outcome is Outcome.FAILED:
+            outcome = GenerateOutcome.FAILED
+            settle = self._ledger.release(reservation, error_code)  # definitively non-billable
+        else:
+            outcome = GenerateOutcome.UNKNOWN
+            settle = self._ledger.mark_unknown(reservation, error_code, reported)
+        settlement = await self._shielded(settle)
+
+        succeeded = outcome is GenerateOutcome.SUCCEEDED
+        if succeeded and settlement.confirmed and settlement.state != "settled":
+            # The ledger kept this "success" as something other than settled (e.g. its cost
+            # exceeded the reservation, so it is `unknown`). Treat it like any other over-bound
+            # result: unknown, no output, no usage. An UNCONFIRMED settlement is untouched by
+            # this: the provider did succeed, so the response still carries the output.
+            outcome, succeeded = GenerateOutcome.UNKNOWN, False
+        return GenerateResult(
+            outcome,
+            request_id=request_id,
+            model=command.model,
+            max_output_tokens=cap,
+            created_at=reservation.created_at,
+            cost=self._cost(settlement, reservation),
+            output=result.text if succeeded else None,
+            input_tokens=result.input_tokens if succeeded else None,
+            output_tokens=result.output_tokens if succeeded else None,
+        )
+
+    # ------------------------------------------------------------------ ledger writes
+
+    def _cost(self, settlement: Settlement, reservation: Reservation) -> CostInfo:
+        period = f"{settlement.budget_period:%Y-%m}"
+        estimated = reservation.estimated_micro_usd
+        # The version comes from the stored row (via the settlement), never from the current
+        # configuration: a reload between reserve and settle must not relabel the cost.
+        version = settlement.pricing_version
+        if not settlement.confirmed:
+            return CostInfo("unconfirmed", estimated, None, None, version, period)
+        return CostInfo(
+            settlement.state,
+            estimated,
+            settlement.settled_micro_usd or 0,
+            settlement.uncertain_micro_usd or 0,
+            version,
+            period,
+        )
+
+    async def _shielded(self, work: Awaitable[Settlement]) -> Settlement:
+        """Run a ledger write in its own task. If the request is cancelled while waiting, the
+        task keeps running (it is tracked in `pending`, which shutdown drains)."""
+        task = asyncio.ensure_future(work)
+        self._pending.add(task)
+        task.add_done_callback(self._write_done)
+        return await asyncio.shield(task)
+
+    def _write_done(self, task: asyncio.Task) -> None:
+        self._pending.discard(task)
+        if not task.cancelled() and task.exception() is not None:  # also marks it retrieved
+            log.error("ledger_write_failed", error_type=type(task.exception()).__name__)
+
+    async def _write_unknown_on_cancel(self, reservation: Reservation) -> None:
+        try:
+            async with asyncio.timeout(CANCEL_WRITE_TIMEOUT_SECONDS):
+                await self._shielded(self._ledger.mark_unknown(reservation, "cancelled"))
+        except Exception as exc:  # noqa: BLE001 - the row then stays `reserved`: counted, safe
+            log.warning("cancel_write_incomplete", error_type=type(exc).__name__)
+
+    # ------------------------------------------------------------------ provider
 
     async def _call(self, provider: Provider, request: ProviderRequest) -> ProviderResult:
         try:
@@ -181,27 +333,28 @@ class GenerateService:
         return result
 
     @staticmethod
-    def _usage_over_bound(
-        request_id: str, command: GenerateCommand, result: ProviderResult
-    ) -> bool:
-        """True if well-formed usage exceeds a bound. Each breach is logged (counts only),
-        so both can be reported for one request."""
-        over = False
-        if result.output_tokens > command.max_output_tokens:
-            over = True
+    def _usage_breach(
+        request_id: str, cap: int, command: GenerateCommand, result: ProviderResult
+    ) -> Breach | None:
+        """Which bound a well-formed result's usage exceeds (None = within both). Each breach
+        is logged (counts only), so both are reported for one request."""
+        over_cap = result.output_tokens > cap
+        if over_cap:
             log.warning(
                 "provider_usage_over_cap",
                 request_id=request_id,
                 output_tokens=result.output_tokens,
-                max_output_tokens=command.max_output_tokens,
+                max_output_tokens=cap,
             )
         input_bytes = len(command.input.encode("utf-8"))
-        if result.input_tokens > input_bytes:  # the R1/mock bound; R2 revisits it per provider
-            over = True
+        over_input = result.input_tokens > input_bytes  # the R1/mock bound; R2 revisits it
+        if over_input:
             log.warning(
                 "provider_usage_over_bound",
                 request_id=request_id,
                 input_tokens=result.input_tokens,
                 input_bytes=input_bytes,
             )
-        return over
+        if over_cap and over_input:
+            return "both"
+        return "output_cap" if over_cap else "input_bound" if over_input else None

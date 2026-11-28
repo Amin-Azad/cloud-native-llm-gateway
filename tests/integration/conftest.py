@@ -30,6 +30,7 @@ from llm_gateway.config import Settings
 from llm_gateway.main import create_app
 from llm_gateway.providers import MockProvider, ProviderRequest
 from tests.conftest import REPO_ROOT
+from tests.integration.ledger_support import counter_mismatches
 
 START_HINT = "Start it with: scripts/dev-env.sh (once) && docker compose up -d postgres"
 
@@ -170,11 +171,14 @@ FAST_HASHER = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
 
 @pytest.fixture
 def clean_api_keys(pg: PgUrls):
-    """Empty llm_gateway.api_keys before and after the test (test database only: `pg` has
-    verified the target)."""
+    """Empty the ledger tables and llm_gateway.api_keys before and after the test (test
+    database only: `pg` has verified the target). Ledger rows go first: requests reference
+    api_keys."""
 
     def wipe() -> None:
         with psycopg.connect(pg.migration, connect_timeout=3) as conn:
+            conn.execute("DELETE FROM llm_gateway.requests")
+            conn.execute("DELETE FROM llm_gateway.budget_periods")
             conn.execute("DELETE FROM llm_gateway.api_keys")
 
     wipe()
@@ -236,16 +240,30 @@ def make_gateway(pg: PgUrls, repo_config_dir, clean_api_keys):
     injects any object with `generate` and `calls`. `repo_config_dir` is the repo's example
     config."""
     stack = ExitStack()
+    made: list[SimpleNamespace] = []
 
     def _make(behavior: str = "success", provider=None):
         settings = Settings(_env_file=None, database_url=pg.runtime, config_dir=repo_config_dir)
         spy = provider if provider is not None else SpyProvider(behavior)
         app = create_app(settings, providers={"mock": spy})
         client = stack.enter_context(TestClient(app))
-        return SimpleNamespace(app=app, client=client, spy=spy, config=app.state.gateway_config)
+        gw = SimpleNamespace(
+            app=app,
+            client=client,
+            spy=spy,
+            config=app.state.gateway_config,
+            check_invariants=True,  # a test that seeds counters by hand sets this to False
+        )
+        made.append(gw)
+        return gw
 
     yield _make
-    stack.close()
+    stack.close()  # lifespan shutdown drains pending ledger writes first
+    # The accounting invariant after EVERY test that used a gateway: each counter equals the
+    # sum of its rows. (Teardown runs before the table wipe of `clean_api_keys`.)
+    if any(gw.check_invariants for gw in made):
+        mismatches = counter_mismatches(pg)
+        assert not mismatches, "ledger counters differ from their rows: " + "; ".join(mismatches)
 
 
 @pytest.fixture

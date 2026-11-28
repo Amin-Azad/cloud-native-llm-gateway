@@ -7,6 +7,7 @@ if a file is invalid.
   the admin script, shown once, stored hashed). The gateway derives the tenant from the key;
   clients never send a tenant id.
 - `allowed_models` are aliases defined in `config/models.yaml`, not provider deployment names.
+- `max_input_bytes` is the largest `input` accepted, in UTF-8 bytes (not characters).
 - Budgets are USD strings parsed as Decimal; the ledger stores integer micro-USD. Budget periods
   are UTC calendar months.
 - `requests_per_minute` and `cache` are reserved fields: validated in R1, enforced only if the

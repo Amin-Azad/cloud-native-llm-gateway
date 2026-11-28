@@ -9,8 +9,15 @@ from fastapi.responses import JSONResponse
 
 
 def error_response(
-    status: int, code: str, message: str, headers: dict[str, str] | None = None
+    status: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+    extra: dict[str, object] | None = None,
 ) -> JSONResponse:
-    return JSONResponse(
-        {"error": {"code": code, "message": message}}, status_code=status, headers=headers
-    )
+    """`extra` adds top-level fields next to `error` (the generate fields of an error that
+    has a ledger record, docs/api/v1.md)."""
+    body: dict[str, object] = {"error": {"code": code, "message": message}}
+    if extra:
+        body.update(extra)
+    return JSONResponse(body, status_code=status, headers=headers)

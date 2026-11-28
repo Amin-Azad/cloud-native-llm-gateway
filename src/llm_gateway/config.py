@@ -29,7 +29,7 @@ MICRO_USD_PER_USD = 1_000_000
 MAX_BUDGET_USD = Decimal("1000000")
 MAX_PRICE_MICRO_USD_PER_1K = 1_000_000_000  # USD 1,000 per 1k tokens: far above any real price
 MAX_OUTPUT_TOKENS = 32_768
-MAX_INPUT_CHARS = 1_000_000
+MAX_INPUT_BYTES = 1_000_000  # UTF-8 bytes, not characters (ADR 0002)
 
 # Allowed mock provider behaviours. config.py must not import providers (layering test), so
 # this is its own copy; MockProvider validates its own set, and a unit test keeps them equal.
@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     mock_behavior: MockBehavior = "success"
     # Per provider call. Bounded so a typo cannot hold a request open for hours.
     provider_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    # At shutdown, how long to wait for ledger writes that outlive their requests (an
+    # `unknown` write after a cancelled provider call). Unfinished ones stay `reserved`.
+    shutdown_drain_seconds: float = Field(default=10.0, gt=0, le=60)
 
     @field_validator("database_url")
     @classmethod
@@ -141,7 +144,7 @@ class TenantSpec(_Strict):
     applications: Annotated[list[ApplicationSpec], Field(min_length=1)]
     allowed_models: Annotated[list[Annotated[StrictStr, Field(pattern=_ID)]], Field(min_length=1)]
     monthly_budget_usd: StrictStr  # string on purpose; parsed exactly below
-    max_input_chars: Annotated[StrictInt, Field(ge=1, le=MAX_INPUT_CHARS)]
+    max_input_bytes: Annotated[StrictInt, Field(ge=1, le=MAX_INPUT_BYTES)]
     max_output_tokens: Annotated[StrictInt, Field(ge=1, le=MAX_OUTPUT_TOKENS)]
     data_classification: Literal["synthetic-only"]
     # Reserved for the backlog: validated, not enforced.

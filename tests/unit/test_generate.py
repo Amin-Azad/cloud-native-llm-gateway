@@ -11,7 +11,15 @@ import pytest
 from llm_gateway.auth import Principal
 from llm_gateway.config import ConfigError, load_config
 from llm_gateway.generate import GenerateCommand, GenerateOutcome, GenerateService
-from llm_gateway.providers import REASONS, MockProvider, Outcome, ProviderRequest, ProviderResult
+from llm_gateway.providers import (
+    NON_BILLABLE_REASONS,
+    REASONS,
+    MockProvider,
+    Outcome,
+    ProviderRequest,
+    ProviderResult,
+)
+from tests.unit.fake_ledger import FakeLedger
 
 TIMEOUT = 0.05
 GRACE = 0.05
@@ -44,9 +52,20 @@ def config(repo_config_dir):
     return load_config(repo_config_dir)
 
 
-def run(config, provider, cmd=None):
-    service = GenerateService(config, {"mock": provider}, TIMEOUT, GRACE)
-    return asyncio.run(service.run(cmd or command()))
+def make_service(config, provider, ledger=None, timeout=TIMEOUT, grace=GRACE):
+    return GenerateService(
+        config,
+        {"mock": provider},
+        timeout,
+        ledger=ledger if ledger is not None else FakeLedger(),
+        worker_id="test-worker",
+        pending=set(),
+        grace_seconds=grace,
+    )
+
+
+def run(config, provider, cmd=None, ledger=None):
+    return asyncio.run(make_service(config, provider, ledger).run(cmd or command()))
 
 
 def test_success_carries_output_and_usage(config):
@@ -59,7 +78,7 @@ def test_success_carries_output_and_usage(config):
 
 
 def test_failed_is_failed_without_output(config):
-    provider = Scripted(ProviderResult(Outcome.FAILED, reason="x"))
+    provider = Scripted(ProviderResult(Outcome.FAILED, reason="mock_failed"))
     result = run(config, provider)
     assert result.outcome is GenerateOutcome.FAILED and result.output is None
     assert len(provider.calls) == 1
@@ -119,7 +138,7 @@ def test_cancellation_propagates_and_is_not_turned_into_a_response(config):
         await asyncio.sleep(30)
 
     provider = Scripted(wait_forever)
-    service = GenerateService(config, {"mock": provider}, timeout_seconds=30, grace_seconds=30)
+    service = make_service(config, provider, timeout=30, grace=30)
 
     async def scenario():
         task = asyncio.create_task(service.run(command()))
@@ -137,7 +156,7 @@ def test_an_adapter_that_raises_cancellation_itself_also_propagates(config):
     async def cancelled(_request):
         raise asyncio.CancelledError
 
-    service = GenerateService(config, {"mock": Scripted(cancelled)}, TIMEOUT, GRACE)
+    service = make_service(config, Scripted(cancelled))
 
     async def scenario():
         with pytest.raises(asyncio.CancelledError):
@@ -148,13 +167,15 @@ def test_an_adapter_that_raises_cancellation_itself_also_propagates(config):
 
 def test_a_model_whose_provider_has_no_adapter_fails_at_startup(config):
     with pytest.raises(ConfigError):
-        GenerateService(config, {}, TIMEOUT)
+        GenerateService(
+            config, {}, TIMEOUT, ledger=FakeLedger(), worker_id="w", pending=set()
+        )
 
 
 # --------------------------------------------------------------------------- malformed results
 
 SECRET = "SECRET-MARKER-5e1 <prompt>"
-FIELD_NAMES = {"result", "outcome", "text", "input_tokens", "output_tokens"}
+FIELD_NAMES = {"result", "outcome", "text", "input_tokens", "output_tokens", "reason"}
 
 
 class Returns:
@@ -219,8 +240,10 @@ def test_a_malformed_result_is_unknown_never_failed_or_succeeded(config, log_str
 
 
 def test_a_failed_or_unknown_result_needs_no_text_or_usage(config, log_stream):
-    for outcome in (Outcome.FAILED, Outcome.UNKNOWN):
-        provider = Returns(ProviderResult(outcome))
+    # A FAILED result is only accepted with a recognized non-billable reason; it needs nothing
+    # else. An UNKNOWN result needs no reason at all.
+    for outcome, reason in ((Outcome.FAILED, "mock_failed"), (Outcome.UNKNOWN, None)):
+        provider = Returns(ProviderResult(outcome, reason=reason))
         result = run(config, provider)
         assert result.outcome is not GenerateOutcome.SUCCEEDED
         assert len(provider.calls) == 1
@@ -229,7 +252,7 @@ def test_a_failed_or_unknown_result_needs_no_text_or_usage(config, log_stream):
 
 @pytest.mark.parametrize("outcome", [Outcome.FAILED, Outcome.UNKNOWN])
 def test_junk_in_a_non_success_results_fields_never_reaches_the_logs(config, log_stream, outcome):
-    junk = ProviderResult(outcome, SECRET, SECRET, [SECRET], "timeout")  # type: ignore[arg-type]
+    junk = ProviderResult(outcome, SECRET, SECRET, [SECRET], "mock_failed")  # type: ignore[arg-type]
     provider = Returns(junk)
     result = run(config, provider)
     assert result.output is None and len(provider.calls) == 1
@@ -343,15 +366,34 @@ def test_an_unrecognized_reason_is_logged_as_unrecognized(config, log_stream, re
         run(config, provider)
         assert len(provider.calls) == 1
     reasons = [e["reason"] for e in named(log_stream, "provider_call")]
-    assert reasons == ["unrecognized"] * 3
+    # UNKNOWN and SUCCESS keep the reason they were given, logged as "unrecognized". A FAILED
+    # with an unrecognized reason is not trusted at all: it becomes UNKNOWN with the fixed
+    # reason `adapter_invalid_result`, so the adapter's value never reaches the log.
+    assert reasons == ["unrecognized", "adapter_invalid_result", "unrecognized"]
     assert "SECRET-MARKER" not in log_stream.getvalue()
 
 
 def test_a_known_reason_is_logged_and_none_stays_none(config, log_stream):
     run(config, Returns(ProviderResult(Outcome.UNKNOWN, reason="timeout")))
-    run(config, Returns(ProviderResult(Outcome.FAILED)))
+    run(config, Returns(ProviderResult(Outcome.FAILED, reason="mock_failed")))
     run(config, Returns(ok()))
-    assert [e["reason"] for e in named(log_stream, "provider_call")] == ["timeout", None, None]
+    assert [e["reason"] for e in named(log_stream, "provider_call")] == [
+        "timeout",
+        "mock_failed",
+        None,
+    ]
+
+
+@pytest.mark.parametrize("reason", [SECRET, None, "timeout", [SECRET]], ids=["secret", "none", "timeout", "list"])
+def test_an_ambiguous_failed_is_logged_by_field_name_only(config, log_stream, reason):
+    provider = Returns(ProviderResult(Outcome.FAILED, reason=reason))  # type: ignore[arg-type]
+    result = run(config, provider)
+    assert result.outcome is GenerateOutcome.UNKNOWN and len(provider.calls) == 1
+    (invalid,) = named(log_stream, "provider_result_invalid")
+    assert invalid["fields"] == ["reason"]  # the field's name, never its value
+    (call,) = named(log_stream, "provider_call")
+    assert (call["outcome"], call["reason"]) == ("unknown", "adapter_invalid_result")
+    assert "SECRET-MARKER" not in log_stream.getvalue()
 
 
 def test_every_reason_the_mock_returns_is_in_the_closed_set():
@@ -360,6 +402,13 @@ def test_every_reason_the_mock_returns_is_in_the_closed_set():
             MockProvider(behavior).generate(ProviderRequest("m", "x", 1, 1))
         )
         assert result.reason in REASONS
+
+
+def test_the_non_billable_reasons_are_a_non_empty_subset_of_the_closed_set():
+    """Non-empty: otherwise no FAILED could ever release. Subset: a releasable reason must
+    also be one the logs recognize."""
+    assert NON_BILLABLE_REASONS
+    assert NON_BILLABLE_REASONS <= REASONS
 
 
 def test_the_real_mock_provider_works_end_to_end(config):
