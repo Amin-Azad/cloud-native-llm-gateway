@@ -31,6 +31,10 @@ MAX_PRICE_MICRO_USD_PER_1K = 1_000_000_000  # USD 1,000 per 1k tokens: far above
 MAX_OUTPUT_TOKENS = 32_768
 MAX_INPUT_CHARS = 1_000_000
 
+# Allowed mock provider behaviours. config.py must not import providers (layering test), so
+# this is its own copy; MockProvider validates its own set, and a unit test keeps them equal.
+MockBehavior = Literal["success", "fail", "timeout", "unknown"]
+
 _ID = r"^[a-z0-9][a-z0-9-]{0,62}$"
 _BUDGET = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$")
 
@@ -77,6 +81,10 @@ class Settings(BaseSettings):
     # Max concurrent Argon2 verifications PER PROCESS. A fixed value on purpose: os.cpu_count()
     # ignores container CPU limits on Python 3.12.
     auth_concurrency: int = Field(default=2, ge=1, le=32)
+    # Mock provider behaviour (success, fail, timeout, unknown). Only the mock reads it.
+    mock_behavior: MockBehavior = "success"
+    # Per provider call. Bounded so a typo cannot hold a request open for hours.
+    provider_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
 
     @field_validator("database_url")
     @classmethod

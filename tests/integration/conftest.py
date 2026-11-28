@@ -12,6 +12,7 @@ import logging
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from llm_gateway.auth import generate_key
 from llm_gateway.config import Settings
 from llm_gateway.log import configure_logging
 from llm_gateway.main import create_app
+from llm_gateway.providers import MockProvider, ProviderRequest
 from tests.conftest import REPO_ROOT
 
 START_HINT = "Start it with: scripts/dev-env.sh (once) && docker compose up -d postgres"
@@ -206,27 +208,39 @@ def insert_key(pg: PgUrls, clean_api_keys):
     return _insert
 
 
-class SpyHandler:
-    """Stands in for the generate placeholder; records every call."""
+class SpyProvider:
+    """Wraps the mock provider and records every ProviderRequest it receives."""
 
-    def __init__(self) -> None:
-        self.calls: list[tuple] = []
+    def __init__(self, behavior: str = "success") -> None:
+        self.calls: list[ProviderRequest] = []
+        self._inner = MockProvider(behavior)  # type: ignore[arg-type]
 
-    async def __call__(self, principal, body):
-        self.calls.append((principal, body))
-        return {"placeholder": True, "tenant_id": principal.tenant_id}
+    async def generate(self, request: ProviderRequest):
+        self.calls.append(request)
+        return await self._inner.generate(request)
 
 
 @pytest.fixture
-def gateway(pg: PgUrls, repo_config_dir, clean_api_keys):
-    """The real app against the real test database, with the generate handler replaced by a
-    spy. `repo_config_dir` is the repo's example config."""
-    settings = Settings(_env_file=None, database_url=pg.runtime, config_dir=repo_config_dir)
-    app = create_app(settings)
-    spy = SpyHandler()
-    app.state.generate_handler = spy
-    with TestClient(app) as client:
-        yield SimpleNamespace(app=app, client=client, spy=spy, config=app.state.gateway_config)
+def make_gateway(pg: PgUrls, repo_config_dir, clean_api_keys):
+    """Factory: the real app against the real test database, with the mock provider wrapped
+    in a spy. `make_gateway("fail")` picks the mock behaviour. `repo_config_dir` is the repo's
+    example config."""
+    stack = ExitStack()
+
+    def _make(behavior: str = "success"):
+        settings = Settings(_env_file=None, database_url=pg.runtime, config_dir=repo_config_dir)
+        spy = SpyProvider(behavior)
+        app = create_app(settings, providers={"mock": spy})
+        client = stack.enter_context(TestClient(app))
+        return SimpleNamespace(app=app, client=client, spy=spy, config=app.state.gateway_config)
+
+    yield _make
+    stack.close()
+
+
+@pytest.fixture
+def gateway(make_gateway):
+    return make_gateway()
 
 
 @pytest.fixture

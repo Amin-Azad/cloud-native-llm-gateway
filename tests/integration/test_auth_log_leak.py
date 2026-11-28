@@ -12,7 +12,7 @@ BODY = {"model": "mock-small", "input": "PROMPT-TEXT-MARKER-91c2"}
 
 
 def test_no_credential_material_reaches_logs_or_admin_stderr(
-    gateway, log_stream, run_admin, pg, migrator_conn
+    gateway, make_gateway, log_stream, run_admin, pg, migrator_conn
 ):
     created = run_admin("create-key", "--app-id", RETAIL_APP, database_url=pg.migration)
     assert created.returncode == 0, created.stderr
@@ -29,7 +29,15 @@ def test_no_credential_material_reaches_logs_or_admin_stderr(
     wrong_key = f"lgw_{key_id}_{'A' * 43}"
     wrong = {"Authorization": f"Bearer {wrong_key}"}
 
-    assert gateway.client.post(URL, json=BODY, headers=good).status_code == 200
+    ok = gateway.client.post(URL, json=BODY, headers=good)
+    assert ok.status_code == 200
+    output = ok.json()["output"]
+    output_words = output.split()
+    assert output_words and all(w.startswith("tok") for w in output_words)
+    # Provider error paths log too: none of them may carry the prompt or any output either.
+    for behavior, status in (("fail", 502), ("timeout", 504), ("unknown", 504)):
+        other = make_gateway(behavior)
+        assert other.client.post(URL, json=BODY, headers=good).status_code == status
     assert gateway.client.post(URL, json=BODY, headers=wrong).status_code == 401
     assert gateway.client.post(URL, json=BODY).status_code == 401
 
@@ -52,8 +60,11 @@ def test_no_credential_material_reaches_logs_or_admin_stderr(
     events = [json.loads(line)["event"] for line in logs.splitlines() if line.strip()]
     assert "auth_stored_hash_invalid" in events  # the corrupt hash WAS reported...
     assert "http_request" in events
+    assert events.count("provider_call") == 4  # the success and the three error paths
 
     forbidden = {
+        "the output text": output,
+        **{f"output word {i}": w for i, w in enumerate(output_words)},
         "the full key": key,
         "the secret": secret,
         "the stored hash": stored_hash,

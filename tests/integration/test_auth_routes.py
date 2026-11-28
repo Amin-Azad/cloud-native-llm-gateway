@@ -1,10 +1,12 @@
 """POST /v1/generate authentication and authorization, on real PostgreSQL.
 
-`gateway.spy` replaces the generate placeholder, so every rejection test can prove the
-handler (the stand-in for the provider) was NOT reached.
+`gateway.spy` wraps the mock provider, so every rejection test can prove the provider was
+NOT reached.
 """
 
 from __future__ import annotations
+
+import json
 
 import pytest
 from fastapi import APIRouter
@@ -20,7 +22,7 @@ from tests.integration.conftest import (
     FAST_HASHER,
     RETAIL_APP,
     RETAIL_TENANT,
-    SpyHandler,
+    SpyProvider,
 )
 from tests.integration.route_sweep import keyless_violations, v1_operations
 
@@ -46,27 +48,24 @@ def assert_standard_401(resp) -> None:
 # --------------------------------------------------------------------------- success
 
 
-def test_valid_key_and_allowed_model_reaches_the_handler_with_the_keys_tenant(
-    gateway, insert_key
-):
+def test_valid_key_and_allowed_model_reaches_the_provider_once(gateway, insert_key, log_stream):
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     resp = gateway.client.post(URL, json=GOOD_BODY, headers=bearer(key))
     assert resp.status_code == 200
-    assert len(gateway.spy.calls) == 1
-    principal, body = gateway.spy.calls[0]
-    assert (principal.key_id, principal.app_id, principal.tenant_id) == (
-        key.key_id,
-        RETAIL_APP,
-        RETAIL_TENANT,
-    )
-    assert body.model == "mock-small"
+    assert [(c.model, c.input, c.max_output_tokens) for c in gateway.spy.calls] == [
+        ("mock-small", "hello", 256)
+    ]
+    # The provider never sees the tenant; the orchestrator's log line shows whose key it was.
+    events = [json.loads(line) for line in log_stream.getvalue().splitlines() if line.strip()]
+    (call,) = [e for e in events if e["event"] == "provider_call"]
+    assert (call["tenant_id"], call["app_id"]) == (RETAIL_TENANT, RETAIL_APP)
 
 
 def test_max_output_tokens_defaults_to_256_and_is_bounded(gateway, insert_key):
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     gateway.client.post(URL, json=GOOD_BODY, headers=bearer(key))
     gateway.client.post(URL, json={**GOOD_BODY, "max_output_tokens": 32768}, headers=bearer(key))
-    assert [c[1].max_output_tokens for c in gateway.spy.calls] == [256, 32768]
+    assert [c.max_output_tokens for c in gateway.spy.calls] == [256, 32768]
     for bad in (0, -1, 32769, None, "5", 1.5):
         resp = gateway.client.post(
             URL, json={**GOOD_BODY, "max_output_tokens": bad}, headers=bearer(key)
@@ -195,9 +194,8 @@ def test_database_outage_during_lookup_fails_closed_with_503(repo_config_dir):
         db_connect_timeout_seconds=1,
         db_pool_timeout_seconds=0.5,
     )
-    app = create_app(settings)
-    spy = SpyHandler()
-    app.state.generate_handler = spy
+    spy = SpyProvider()
+    app = create_app(settings, providers={"mock": spy})
     with TestClient(app) as client:
         resp = client.post(URL, json=GOOD_BODY, headers=bearer(generate_key(FAST_HASHER)))
     assert resp.status_code == 503
@@ -219,16 +217,29 @@ def test_tenant_id_in_the_body_is_rejected_not_ignored(gateway, insert_key):
     assert gateway.spy.calls == []
 
 
-def test_tenant_hints_in_header_or_query_are_ignored(gateway, insert_key):
+def test_tenant_hints_in_header_or_query_do_not_change_the_tenant(
+    gateway, insert_key, log_stream
+):
     key = insert_key(DOCS_APP, DOCS_TENANT)
+    hints = {"X-Tenant-Id": RETAIL_TENANT, "X-Tenant": RETAIL_TENANT}
+    url = f"{URL}?tenant_id={RETAIL_TENANT}"
+
+    # demo-retail may use mock-large, demo-docs may not: if the hints won, this would be 200.
     resp = gateway.client.post(
-        f"{URL}?tenant_id={RETAIL_TENANT}",
-        json=GOOD_BODY,
-        headers={**bearer(key), "X-Tenant-Id": RETAIL_TENANT, "X-Tenant": RETAIL_TENANT},
+        url, json={"model": "mock-large", "input": "x"}, headers={**bearer(key), **hints}
     )
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "model_not_allowed"
+    assert gateway.spy.calls == []
+
+    # Positive case: a model demo-docs does allow still works, and the provider is called once.
+    resp = gateway.client.post(url, json=GOOD_BODY, headers={**bearer(key), **hints})
     assert resp.status_code == 200
-    assert resp.json()["tenant_id"] == DOCS_TENANT
-    assert gateway.spy.calls[0][0].tenant_id == DOCS_TENANT
+    assert len(gateway.spy.calls) == 1
+    # The provider never sees the tenant; the orchestrator's log line shows whose key it was.
+    events = [json.loads(line) for line in log_stream.getvalue().splitlines() if line.strip()]
+    (call,) = [e for e in events if e["event"] == "provider_call"]
+    assert call["tenant_id"] == DOCS_TENANT
 
 
 # --------------------------------------------------------------------------- 403

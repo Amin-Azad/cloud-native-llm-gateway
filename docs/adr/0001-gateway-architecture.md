@@ -64,6 +64,16 @@ timeout / unknown are selected by a gateway setting or by a test fixture. The mo
 never reads the prompt to choose a behaviour. Adding a provider means adding one adapter and a
 `provider:` value in `models.yaml`. The API and ledger do not change.
 
+**Implementation notes (R1).** `ProviderResult` also carries an optional `reason`: a fixed
+short code (`timeout`, `mock_unknown`, ...) used only in logs, never provider text. The
+orchestrator does not trust adapters to behave: an adapter that raises an `Exception`, hangs
+past its timeout plus a short grace period, or returns an invalid result is recorded as
+`unknown`, never `failed`, because the call may have been sent and billed. Only `Exception`
+is caught: `asyncio.CancelledError` (client disconnect, shutdown) propagates and is never
+turned into a response. The provider is called at most once per request. The registry
+`provider: value -> adapter` is built in `main.py`, and the service refuses to start if a
+model names a provider with no adapter.
+
 **No business-specific logic.** The core knows only tenants, applications, models, budgets
 and requests. A consumer's domain (products, documents) lives only in its own code and prompt
 text, which the gateway passes through without inspecting or logging. Example consumers live

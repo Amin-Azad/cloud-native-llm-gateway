@@ -1,7 +1,8 @@
 """`/v1` routes.
 
 Order of checks for POST /v1/generate, fixed on purpose (ADR 0003):
-    authenticate -> content type -> parse and validate body -> model allowlist -> handler
+    authenticate -> content type -> parse and validate body -> model allowlist -> provider
+    (the provider is reached only through llm_gateway.generate, never imported here)
 Authentication runs FIRST and the route takes the raw Request, because FastAPI would
 otherwise decode the body before any dependency runs, and an unauthenticated caller with
 malformed JSON would get a 422 instead of a 401. Every /v1 route must call `_authenticate`
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from llm_gateway.api.errors import error_response
 from llm_gateway.auth import AuthUnavailable, Principal, Unauthenticated
+from llm_gateway.generate import GenerateCommand, GenerateOutcome
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -97,7 +99,40 @@ async def generate(request: Request) -> JSONResponse:
             403, "model_not_allowed", "The model is unknown or not allowed for this tenant."
         )
 
-    # TEMPORARY (until the provider interface and ledger in 1.4/1.5): the placeholder is
-    # called only after every rejection above, so tests can prove it is not called on them.
-    result = await request.app.state.generate_handler(principal, body)
-    return JSONResponse(result)
+    # Called only after every rejection above, so tests can prove the provider is not reached
+    # on them. The service never sees HTTP; the status mapping lives here.
+    result = await request.app.state.generate_service.run(
+        GenerateCommand(
+            principal=principal,
+            model=body.model,
+            input=body.input,
+            max_output_tokens=body.max_output_tokens,
+        )
+    )
+    if result.outcome is GenerateOutcome.FAILED:
+        return error_response(502, "provider_error", "The model provider failed.")
+    if result.outcome is GenerateOutcome.UNKNOWN:
+        return error_response(
+            504,
+            "outcome_unknown",
+            "The provider outcome is unknown and the request may have been billed. "
+            "Do not retry blindly.",
+        )
+    has_usage = result.input_tokens is not None and result.output_tokens is not None
+    # Only fields docs/api/v1.md defines. `cost` and `replayed` need the ledger
+    # (see the interim note there).
+    return JSONResponse(
+        {
+            "request_id": result.request_id,
+            "model": result.model,
+            "outcome": "succeeded",
+            "output": result.output,
+            "max_output_tokens": result.max_output_tokens,
+            "usage": (
+                {"input_tokens": result.input_tokens, "output_tokens": result.output_tokens}
+                if has_usage
+                else None
+            ),
+            "created_at": result.created_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        }
+    )
