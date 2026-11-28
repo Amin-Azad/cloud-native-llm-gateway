@@ -74,6 +74,43 @@ class _Unaccountable(Exception):
     The request stays `reserved`; nothing is refunded."""
 
 
+class _KeyReadUntrusted(Exception):
+    """The duplicate-key read cannot be trusted: the transaction is not READ COMMITTED, or the
+    INSERT reported a conflict that the follow-up read cannot see. Fails closed (becomes
+    LedgerUnavailable, no provider call); nothing was written."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredRequest:
+    """The ledger row of an earlier request that used the same idempotency key. `state` is a
+    ledger state only: `unconfirmed` is never stored."""
+
+    request_id: str
+    state: Literal["settled", "released", "unknown", "reserved"]
+    model: str
+    max_output_tokens: int  # the effective cap, as stored
+    estimated_micro_usd: int
+    settled_micro_usd: int | None
+    uncertain_micro_usd: int | None
+    pricing_version: str
+    budget_period: date  # the row's own period, which can be an earlier month
+    created_at: datetime
+
+
+class IdempotentReplay(Exception):
+    """The key exists with the same payload hash. Nothing was reserved or written and the
+    provider must NOT be called: the caller answers from `record`."""
+
+    def __init__(self, record: StoredRequest) -> None:
+        self.record = record
+        super().__init__("idempotent replay")
+
+
+class IdempotencyKeyReused(Exception):
+    """The key exists with a DIFFERENT payload hash (in any state). Nothing was written and
+    the provider must not be called."""
+
+
 @dataclass(frozen=True, slots=True)
 class ReserveCommand:
     request_id: str
@@ -90,6 +127,14 @@ class ReserveCommand:
     estimated_micro_usd: int
     budget_limit_micro_usd: int
     worker_id: str
+    # Both set or both None. The hash is of the validated request (idempotency.payload_hash);
+    # the ledger never sees the request content.
+    idempotency_key: str | None = None
+    payload_hash: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.idempotency_key is None) != (self.payload_hash is None):
+            raise ValueError("idempotency_key and payload_hash are set together or not at all")
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,8 +265,16 @@ class Ledger:
     # ------------------------------------------------------------------ reserve
 
     async def reserve(self, cmd: ReserveCommand) -> Reservation:
-        """Transaction 1. Raises BudgetExceeded, BudgetConfigMismatch or LedgerUnavailable;
-        in every case the provider must not be called. Returns only after COMMIT succeeded."""
+        """Transaction 1. Raises BudgetExceeded, BudgetConfigMismatch, LedgerUnavailable,
+        IdempotentReplay or IdempotencyKeyReused; in every case the provider must not be
+        called. Returns only after COMMIT succeeded.
+
+        Idempotency (ADR 0002): once the period row is locked, an existing
+        (tenant, idempotency key) is answered BEFORE any cost, budget, pricing or config
+        rejection. The INSERT with ON CONFLICT DO NOTHING is the authoritative guard (the
+        unique constraint spans periods); the one rejection that must run before it (an estimate
+        that cannot be stored) first looks the key up under the same lock. Lock order stays
+        period row -> request row, and no check is separated from its action by a gap."""
         committing = False
         try:
             async with self.pool.connection() as conn:
@@ -239,29 +292,23 @@ class Ledger:
                     (cmd.tenant_id,),
                 )
                 period, limit, reserved, settled, uncertain = await cur.fetchone()
-                if limit != cmd.budget_limit_micro_usd:
-                    log.error("budget_config_mismatch", tenant_id=cmd.tenant_id)
-                    raise BudgetConfigMismatch
-                cur = await conn.execute(
-                    f"SELECT EXISTS (SELECT 1 FROM {_SCHEMA}.requests WHERE tenant_id = %s "
-                    "AND budget_period = %s AND state = 'unknown' AND usage_breach IS NOT NULL "
-                    "AND (reported_cost_micro_usd IS NULL "
-                    "OR reported_cost_micro_usd > uncertain_micro_usd))",
-                    (cmd.tenant_id, period),
-                )
-                if (await cur.fetchone())[0]:
-                    log.warning("reserve_rejected", tenant_id=cmd.tenant_id, reason="unaccounted")
-                    raise BudgetExceeded("unaccounted_usage")
-                # Python integers: no overflow however large the counters are.
-                available = limit - reserved - settled - uncertain
-                if not fits_bigint(cmd.estimated_micro_usd) or cmd.estimated_micro_usd > available:
+                if not fits_bigint(cmd.estimated_micro_usd):
+                    # Cannot be stored, so it cannot reach the INSERT. An existing key still
+                    # wins over this rejection (a pricing change must not break a replay).
+                    await self._answer_existing_key(conn, cmd)
                     raise BudgetExceeded("insufficient")
+                # FIRST statement that can be answered by an existing key: the unique
+                # constraint spans periods, so a key stored in an earlier month conflicts too.
+                # A concurrent holder of the key makes this wait for its COMMIT or ROLLBACK.
                 cur = await conn.execute(
                     f"INSERT INTO {_SCHEMA}.requests (id, tenant_id, app_id, key_id, model, "
                     "provider, pricing_version, input_price_micro_usd_per_1k, "
                     "output_price_micro_usd_per_1k, budget_period, max_output_tokens, "
-                    "input_bytes, state, estimated_micro_usd, worker_id) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s) "
+                    "input_bytes, state, estimated_micro_usd, worker_id, "
+                    "idempotency_key, payload_hash) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, "
+                    "%s, %s) "
+                    "ON CONFLICT (tenant_id, idempotency_key) DO NOTHING "
                     "RETURNING created_at",
                     (
                         uuid.UUID(cmd.request_id),
@@ -278,9 +325,35 @@ class Ledger:
                         cmd.input_bytes,
                         cmd.estimated_micro_usd,
                         cmd.worker_id,
+                        cmd.idempotency_key,
+                        cmd.payload_hash,
                     ),
                 )
-                (created_at,) = await cur.fetchone()
+                inserted = await cur.fetchone()
+                if inserted is None:
+                    # DO NOTHING fired: the key exists (a NULL key never conflicts). Answer
+                    # from the stored row; nothing of this transaction is kept.
+                    await self._answer_existing_key(conn, cmd, conflict=True)
+                (created_at,) = inserted
+                # Only now the rejections: a failed one rolls the inserted row back with it,
+                # so a rejected request stores nothing and its key stays usable.
+                if limit != cmd.budget_limit_micro_usd:
+                    log.error("budget_config_mismatch", tenant_id=cmd.tenant_id)
+                    raise BudgetConfigMismatch
+                cur = await conn.execute(
+                    f"SELECT EXISTS (SELECT 1 FROM {_SCHEMA}.requests WHERE tenant_id = %s "
+                    "AND budget_period = %s AND state = 'unknown' AND usage_breach IS NOT NULL "
+                    "AND (reported_cost_micro_usd IS NULL "
+                    "OR reported_cost_micro_usd > uncertain_micro_usd))",
+                    (cmd.tenant_id, period),
+                )
+                if (await cur.fetchone())[0]:
+                    log.warning("reserve_rejected", tenant_id=cmd.tenant_id, reason="unaccounted")
+                    raise BudgetExceeded("unaccounted_usage")
+                # Python integers: no overflow however large the counters are.
+                available = limit - reserved - settled - uncertain
+                if cmd.estimated_micro_usd > available:
+                    raise BudgetExceeded("insufficient")
                 await conn.execute(
                     f"UPDATE {_SCHEMA}.budget_periods SET reserved_micro_usd = "
                     "reserved_micro_usd + %s WHERE tenant_id = %s AND period_start = %s",
@@ -289,7 +362,7 @@ class Ledger:
                 committing = True
                 await conn.commit()
                 committing = False
-        except (BudgetExceeded, BudgetConfigMismatch):
+        except (BudgetExceeded, BudgetConfigMismatch, IdempotentReplay, IdempotencyKeyReused):
             raise
         except Exception as exc:  # noqa: BLE001 - any ledger failure fails closed
             log.error(
@@ -306,6 +379,53 @@ class Ledger:
             estimated_micro_usd=cmd.estimated_micro_usd,
             created_at=created_at,
             pricing_version=cmd.pricing_version,
+        )
+
+    @staticmethod
+    async def _answer_existing_key(conn, cmd: ReserveCommand, *, conflict: bool = False) -> None:
+        """Inside the reserve transaction, with the period row locked.
+
+        Looks up (tenant, key). If it exists: roll back, then raise IdempotencyKeyReused (the
+        stored hash differs, checked BEFORE the stored state, so a different payload is
+        reported in every state, `reserved` included) or IdempotentReplay. If it does not exist
+        and `conflict` is False (the caller is only probing), returns. If it does not exist but
+        the INSERT reported a conflict, something is wrong: fail closed (LedgerUnavailable via
+        the caller), never reserve and never call the provider.
+        """
+        if cmd.idempotency_key is None:
+            if conflict:  # a NULL key cannot conflict: unreachable, but never guess
+                raise _KeyReadUntrusted
+            return
+        # The follow-up read must be a NEW snapshot, which only READ COMMITTED gives.
+        cur = await conn.execute("SELECT current_setting('transaction_isolation')")
+        if (await cur.fetchone())[0] != "read committed":
+            log.error("reserve_isolation_unexpected", tenant_id=cmd.tenant_id)
+            raise _KeyReadUntrusted
+        cur = await conn.execute(
+            "SELECT id, state, model, max_output_tokens, estimated_micro_usd, "
+            "settled_micro_usd, uncertain_micro_usd, pricing_version, budget_period, "
+            f"created_at, payload_hash FROM {_SCHEMA}.requests "
+            "WHERE tenant_id = %s AND idempotency_key = %s",
+            (cmd.tenant_id, cmd.idempotency_key),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            if conflict:
+                log.error("idempotency_conflict_row_missing", tenant_id=cmd.tenant_id)
+                raise _KeyReadUntrusted
+            return
+        await conn.rollback()  # releases the period lock; nothing was written
+        (request_id, state, model, max_tokens, estimated, settled, uncertain, version,
+         period, created_at, stored_hash) = row  # fmt: skip
+        if stored_hash != cmd.payload_hash:
+            log.warning("idempotency_key_reused", tenant_id=cmd.tenant_id)
+            raise IdempotencyKeyReused
+        log.info("idempotent_replay", tenant_id=cmd.tenant_id, request_id=str(request_id), state=state)
+        raise IdempotentReplay(
+            StoredRequest(
+                str(request_id), state, model, max_tokens, estimated, settled, uncertain,
+                version, period, created_at,
+            )  # fmt: skip
         )
 
     # ------------------------------------------------------------------ transitions
@@ -534,11 +654,14 @@ __all__ = [
     "SETTLE_ATTEMPTS",
     "BudgetConfigMismatch",
     "BudgetExceeded",
+    "IdempotencyKeyReused",
+    "IdempotentReplay",
     "Ledger",
     "LedgerUnavailable",
     "ReportedUsage",
     "ReserveCommand",
     "Reservation",
     "Settlement",
+    "StoredRequest",
     "UsageReport",
 ]

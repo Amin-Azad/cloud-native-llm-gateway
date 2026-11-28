@@ -6,8 +6,10 @@ domain result and knows nothing about HTTP; the API layer maps outcomes to statu
 Flow, with no database transaction or pooled connection held during the provider call:
     clamp the output cap -> estimate -> ledger.reserve (committed) -> provider (once, no retry)
     -> ledger.settle / release / mark_unknown (a new transaction).
-Ledger errors raised by `reserve` (BudgetExceeded, BudgetConfigMismatch, LedgerUnavailable)
-propagate: in every one of those cases the provider was not called.
+Ledger errors raised by `reserve` (BudgetExceeded, BudgetConfigMismatch, LedgerUnavailable,
+IdempotencyKeyReused) propagate: in every one of those cases the provider was not called. An
+IdempotentReplay (the key already exists with the same payload) is answered from the stored
+row, also without a provider call.
 
 Safety net around the adapter: an adapter that raises or hangs is treated as `unknown`, never
 `failed`, because the call may have been sent and billed. Only `Exception` is caught there.
@@ -34,13 +36,16 @@ import structlog
 
 from llm_gateway.auth import Principal
 from llm_gateway.config import ConfigError, GatewayConfig
+from llm_gateway.idempotency import payload_hash
 from llm_gateway.ledger import (
     Breach,
+    IdempotentReplay,
     Ledger,
     ReportedUsage,
     Reservation,
     ReserveCommand,
     Settlement,
+    StoredRequest,
     estimate_micro_usd,
 )
 from llm_gateway.providers import (
@@ -104,6 +109,7 @@ class GenerateOutcome(enum.Enum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"  # provider did not bill
     UNKNOWN = "unknown"  # may have been billed
+    IN_PROGRESS = "in_progress"  # only on a replay of a request that has not finished
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +118,7 @@ class GenerateCommand:
     model: str  # an alias already checked against the tenant's allowlist
     input: str
     max_output_tokens: int  # as requested; the effective cap is computed here
+    idempotency_key: str | None = None  # already validated by the API layer
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +145,15 @@ class GenerateResult:
     output: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    replayed: bool = False  # True: the stored record of an earlier request with the same key
+
+
+_REPLAY_OUTCOME = {
+    "settled": GenerateOutcome.SUCCEEDED,
+    "released": GenerateOutcome.FAILED,
+    "unknown": GenerateOutcome.UNKNOWN,
+    "reserved": GenerateOutcome.IN_PROGRESS,
+}
 
 
 class GenerateService:
@@ -171,9 +187,21 @@ class GenerateService:
         input_bytes = len(command.input.encode("utf-8"))
         request_id = str(uuid.uuid4())
 
-        # Raises BudgetExceeded / BudgetConfigMismatch / LedgerUnavailable. Returns only after
-        # the reservation is COMMITTED. Until then the provider is not reachable from here.
-        reservation = await self._ledger.reserve(
+        key = command.idempotency_key
+        # Raises BudgetExceeded / BudgetConfigMismatch / LedgerUnavailable / IdempotencyKeyReused,
+        # or IdempotentReplay (answered from the stored row below: never a provider call).
+        # Returns only after the reservation is COMMITTED. Until then the provider is not
+        # reachable from here.
+        try:
+            reservation = await self._reserve(
+                command, spec, tenant, cap, input_bytes, request_id, key
+            )
+        except IdempotentReplay as dup:
+            return self._replay_result(dup.record)
+        return await self._call_and_settle(command, spec, reservation, cap, request_id)
+
+    async def _reserve(self, command, spec, tenant, cap, input_bytes, request_id, key):
+        return await self._ledger.reserve(
             ReserveCommand(
                 request_id=request_id,
                 tenant_id=command.principal.tenant_id,
@@ -194,9 +222,41 @@ class GenerateService:
                 ),
                 budget_limit_micro_usd=tenant.monthly_budget_micro_usd,
                 worker_id=self._worker_id,
+                idempotency_key=key,
+                # Identity = what the client asked for (default applied), not the effective cap.
+                payload_hash=(
+                    None
+                    if key is None
+                    else payload_hash(command.model, command.input, command.max_output_tokens)
+                ),
             )
         )
 
+    @staticmethod
+    def _replay_result(record: StoredRequest) -> GenerateResult:
+        """The stored record of an earlier request with the same key and payload. No output
+        and no usage are stored, so none are returned; amounts come from the row."""
+        log.info("replay_served", request_id=record.request_id, state=record.state)
+        return GenerateResult(
+            _REPLAY_OUTCOME[record.state],
+            request_id=record.request_id,
+            model=record.model,
+            max_output_tokens=record.max_output_tokens,
+            created_at=record.created_at,
+            cost=CostInfo(
+                record.state,
+                record.estimated_micro_usd,
+                record.settled_micro_usd or 0,
+                record.uncertain_micro_usd or 0,
+                record.pricing_version,
+                f"{record.budget_period:%Y-%m}",
+            ),
+            replayed=True,
+        )
+
+    async def _call_and_settle(
+        self, command: GenerateCommand, spec, reservation: Reservation, cap: int, request_id: str
+    ) -> GenerateResult:
         provider_request = ProviderRequest(
             model=command.model,  # R2: spec.provider_model (the deployment name)
             input=command.input,

@@ -117,12 +117,15 @@ already in flight. It is flagged, and no new request is admitted after it.
    6 × `max_input_bytes` + 16 KiB (JSON escaping can make one input byte six body bytes), so
    a missing or false `Content-Length` cannot make the gateway buffer an unbounded body.
 2. **Reserve** (transaction 1): upsert and `SELECT … FOR UPDATE` the
-   `(tenant, current period)` row, then check the limit (see "Budget limit consistency").
-   `INSERT` into `requests`. **Until the idempotency migration (Prompt 1.6) the `INSERT`
-   has no conflict clause**, because the table has no idempotency columns yet; 1.6 adds
-   `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`, and on conflict the transaction
-   rolls back and the flow goes to Idempotency below. If the estimate doesn't fit, roll back
-   → 402 `budget_exceeded`. Otherwise `reserved += estimate`. **COMMIT.**
+   `(tenant, current period)` row. Then `INSERT` into `requests` with
+   `ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`. **This `INSERT` is the first
+   statement that can reject or answer the request**: on conflict the transaction reads the
+   stored row, rolls back, and the flow goes to Idempotency below, before any limit, budget,
+   pricing or config check. (The one rejection that must run before the `INSERT`, an estimate
+   that does not fit `bigint`, first looks the key up under the same lock.) Only after a
+   successful `INSERT` come the limit and config checks (see "Budget limit consistency"). If
+   the estimate doesn't fit, roll back (the inserted row goes with it) → 402
+   `budget_exceeded`. Otherwise `reserved += estimate`. **COMMIT.**
 3. **Call the provider** once, with a timeout and no transaction or pooled connection held.
 4. **Settle** (transaction 2): lock the period row from the request's stored
    `budget_period`, then run the guarded transition.
@@ -184,10 +187,22 @@ still alive, its later settle finds `state ≠ 'reserved'`, changes nothing, and
   `settled` → 200, `released` → 502, `unknown` → 504, still `reserved` → 409
   `request_in_progress`. A replay in a later month returns the original row; the key is not
   scoped to a period.
-- **Same key, different hash** → 409 `idempotency_key_reused`.
+- **Same key, different hash** → 409 `idempotency_key_reused`, **in every state**, `reserved`
+  included. The hash is compared before the state is looked at. The body carries no ledger
+  fields.
 - **Concurrent duplicates:** the unique constraint makes the second `INSERT` wait until the
-  first commits. It then conflicts and becomes a replay. This holds even across a month
+  first commits (its reserve transaction is short and never waits for the provider). It then
+  conflicts and becomes a replay: 409 `request_in_progress` while the first request is in its
+  provider call, the mirrored status once it has finished. This holds even across a month
   boundary, where the two requests would lock different period rows.
+- **Precedence.** Security and validation checks always run first and are not skipped for a
+  key: authentication, content type, the header, body validation, the model allowlist and the
+  input size limit. After them, **an existing key is answered before every cost, budget,
+  pricing and config rejection** (402, 503 `budget_config_mismatch`, an estimate that does not
+  fit `bigint`): a retry of an accepted request gets its replay or its 409 even if the budget
+  is used up, the pricing changed, or the row is in an earlier period. Consequence: after an
+  allowlist or input-limit change, a retry may get 403 or 413 although the original request
+  ran and was billed.
 - **Guarantee:** at most one gateway-initiated provider call per accepted
   `(tenant, idempotency key)`. It is not exactly-once: an `unknown` call may or may not have
   run at the provider. A request **without** a key has no duplicate protection.
@@ -275,6 +290,33 @@ configuration and the in-memory reservation.
 
 **`/v1/usage`** reads one tenant (taken from the key) in one statement, so its numbers come
 from one snapshot.
+
+## Implementation notes (R1, Prompt 1.6)
+
+- **Migration `0004_idempotency`:** nullable `idempotency_key` and `payload_hash`;
+  `CHECK` key ~ `^[!-~]{1,128}$` (printable ASCII, no spaces), hash ~ `^[0-9a-f]{64}$`, and
+  both set or both NULL (stricter than "hash required when a key is set"); `UNIQUE (tenant_id,
+  idempotency_key)`. No new grant: the runtime role's table-level `SELECT`/`INSERT` cover the
+  columns and its per-column `UPDATE` list does not, so it cannot change them.
+- **Reserve order:** period upsert and lock → `INSERT … ON CONFLICT DO NOTHING` → limit,
+  unaccounted-usage and budget checks → counter update → `COMMIT`. A rejection rolls back the
+  whole transaction, so a rejected request stores nothing and its key stays usable. Lock order
+  is unchanged (period row → request row).
+- **Duplicate read.** When `DO NOTHING` returns no row, the same transaction reads the stored
+  row (a new statement, hence a new snapshot) and rolls back. This needs `READ COMMITTED`: the
+  transaction asserts it (`transaction_isolation`) before the read and fails closed otherwise.
+  If the read finds no row either, reserve fails closed (503 `ledger_unavailable`, no provider
+  call, nothing written).
+- **API of the ledger:** `reserve` never returns normally for an existing key. It raises
+  `IdempotentReplay(record)` or `IdempotencyKeyReused`, so no caller can reach the provider by
+  forgetting a check.
+- **Replay response** comes only from the row: original `request_id`, `created_at`, model,
+  effective cap, `pricing_version`, `budget_period` and amounts; `outcome` is `succeeded` /
+  `failed` / `unknown` / `in_progress`; `output` and `usage` are null; `replayed` is true. The
+  key and the hash are never logged.
+- **Known limits:** a `reserved` row whose original request was `unconfirmed` or whose reserve
+  commit was ambiguous answers 409 `request_in_progress` until an operator resolves it
+  (crash recovery, not built yet). An unkeyed request has no protection.
 
 ## Alternatives considered
 | Option | Why not |

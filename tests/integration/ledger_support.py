@@ -76,6 +76,67 @@ def seed_reserved_request(
     return str(request_id)
 
 
+def seed_keyed_request(
+    pg,
+    key,
+    tenant,
+    app,
+    period,
+    *,
+    idem_key,
+    payload_hash,
+    state="reserved",
+    estimated=1000,
+    settled=400,
+    uncertain=1000,
+    pricing_version="mock-2026-11",
+    model="mock-small",
+    max_output_tokens=10,
+) -> str:
+    """A request row with an idempotency key, in the given state and period, with the period's
+    counters moved exactly as the real ledger would (so the counter invariant holds)."""
+    request_id = uuid.uuid4()
+    shape = {
+        "reserved": ("NULL, NULL, NULL, NULL, NULL", 0, 0),
+        "settled": ("%(settled)s, 3, 5, NULL, now()", settled, 0),
+        "released": ("NULL, NULL, NULL, NULL, now()", 0, 0),
+        "unknown": ("NULL, NULL, NULL, %(uncertain)s, now()", 0, uncertain),
+    }
+    columns_sql, add_settled, add_uncertain = shape[state]
+    add_reserved = estimated if state == "reserved" else 0
+    with psycopg.connect(pg.migration, connect_timeout=5) as conn:
+        conn.execute(
+            "INSERT INTO llm_gateway.budget_periods (tenant_id, period_start, "
+            "budget_limit_micro_usd, reserved_micro_usd, settled_micro_usd, uncertain_micro_usd) "
+            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (tenant_id, period_start) DO UPDATE SET "
+            "reserved_micro_usd = llm_gateway.budget_periods.reserved_micro_usd + %s, "
+            "settled_micro_usd = llm_gateway.budget_periods.settled_micro_usd + %s, "
+            "uncertain_micro_usd = llm_gateway.budget_periods.uncertain_micro_usd + %s",
+            (
+                tenant, period, CONFIG_LIMIT_MICRO_USD[tenant], add_reserved, add_settled,
+                add_uncertain, add_reserved, add_settled, add_uncertain,
+            ),  # fmt: skip
+        )
+        conn.execute(
+            "INSERT INTO llm_gateway.requests (id, tenant_id, app_id, key_id, model, provider, "
+            "pricing_version, input_price_micro_usd_per_1k, output_price_micro_usd_per_1k, "
+            "budget_period, max_output_tokens, input_bytes, state, estimated_micro_usd, "
+            "worker_id, idempotency_key, payload_hash, settled_micro_usd, input_tokens, "
+            "output_tokens, uncertain_micro_usd, finished_at) "
+            "VALUES (%(id)s, %(tenant)s, %(app)s, %(key)s, %(model)s, 'mock', %(version)s, "
+            "500, 1500, %(period)s, %(cap)s, 10, %(state)s, %(estimated)s, 'seed', "
+            f"%(idem)s, %(hash)s, {columns_sql})",
+            {
+                "id": request_id, "tenant": tenant, "app": app, "key": key.key_id,
+                "model": model, "version": pricing_version, "period": period,
+                "cap": max_output_tokens, "state": state, "estimated": estimated,
+                "idem": idem_key, "hash": payload_hash, "settled": settled,
+                "uncertain": uncertain,
+            },
+        )  # fmt: skip
+    return str(request_id)
+
+
 def fetch_rows(pg, sql: str, params=()):
     with psycopg.connect(pg.migration, connect_timeout=5) as conn:
         return conn.execute(sql, params).fetchall()

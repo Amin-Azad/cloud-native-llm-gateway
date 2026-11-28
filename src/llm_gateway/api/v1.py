@@ -1,8 +1,10 @@
 """`/v1` routes.
 
 Order of checks for POST /v1/generate, fixed on purpose (ADR 0003):
-    authenticate -> content type -> capped body read (413) -> parse and validate body (422)
-    -> model allowlist (403) -> input byte limit (413) -> llm_gateway.generate
+    authenticate -> content type -> Idempotency-Key header (422) -> capped body read (413)
+    -> parse and validate body (422) -> model allowlist (403) -> input byte limit (413)
+    -> llm_gateway.generate (where an existing key is answered before any budget, pricing or
+    config rejection; ADR 0002)
     (the provider is reached only through llm_gateway.generate, never imported here)
 Authentication runs FIRST and the route takes the raw Request, because FastAPI would
 otherwise decode the body before any dependency runs, and an unauthenticated caller with
@@ -29,7 +31,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from llm_gateway.api.errors import error_response
 from llm_gateway.auth import AuthUnavailable, Principal, Unauthenticated
 from llm_gateway.generate import GenerateCommand, GenerateOutcome, GenerateResult
-from llm_gateway.ledger import BudgetConfigMismatch, BudgetExceeded, LedgerUnavailable
+from llm_gateway.idempotency import InvalidIdempotencyKey, parse_idempotency_key
+from llm_gateway.ledger import (
+    BudgetConfigMismatch,
+    BudgetExceeded,
+    IdempotencyKeyReused,
+    LedgerUnavailable,
+)
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -138,7 +146,7 @@ def _generate_body(result: GenerateResult) -> dict[str, object]:
             "pricing_version": cost.pricing_version,
             "budget_period": cost.budget_period,
         },
-        "replayed": False,  # idempotency (Prompt 1.6) is not implemented yet
+        "replayed": result.replayed,
         "created_at": result.created_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
 
@@ -160,6 +168,10 @@ async def generate(request: Request) -> JSONResponse:
     tenant = request.app.state.gateway_config.tenants[principal.tenant_id]
     if not _is_json(request):
         raise RequestValidationError([])
+    try:  # before the body is read; the value is never echoed or logged
+        idempotency_key = parse_idempotency_key(request.headers.getlist("idempotency-key"))
+    except InvalidIdempotencyKey:
+        raise RequestValidationError([]) from None
     raw = await read_capped(request, body_cap(tenant.max_input_bytes))
     if raw is None:
         return _input_too_large()
@@ -186,7 +198,15 @@ async def generate(request: Request) -> JSONResponse:
                 model=body.model,
                 input=body.input,
                 max_output_tokens=body.max_output_tokens,
+                idempotency_key=idempotency_key,
             )
+        )
+    except IdempotencyKeyReused:
+        # No ledger fields: nothing of the other request is revealed beyond the conflict.
+        return error_response(
+            409,
+            "idempotency_key_reused",
+            "This Idempotency-Key was used with a different request.",
         )
     except BudgetExceeded:
         return error_response(
@@ -200,6 +220,14 @@ async def generate(request: Request) -> JSONResponse:
         return ledger_unavailable_response()
 
     fields = _generate_body(result)
+    if result.outcome is GenerateOutcome.IN_PROGRESS:
+        return error_response(
+            409,
+            "request_in_progress",
+            "The original request with this Idempotency-Key has not finished. "
+            "Retry later with the same key.",
+            extra=fields,
+        )
     if result.outcome is GenerateOutcome.FAILED:
         return error_response(
             502, "provider_error", "The model provider failed.", extra=fields
