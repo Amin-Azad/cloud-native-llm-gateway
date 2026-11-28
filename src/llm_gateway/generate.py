@@ -26,11 +26,44 @@ import structlog
 
 from llm_gateway.auth import Principal
 from llm_gateway.config import ConfigError, GatewayConfig
-from llm_gateway.providers import Outcome, Provider, ProviderRequest, ProviderResult
+from llm_gateway.providers import REASONS, Outcome, Provider, ProviderRequest, ProviderResult
 
 log = structlog.get_logger("llm_gateway.generate")
 
 DEFAULT_GRACE_SECONDS = 0.5
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and value >= 0  # type() on purpose: bool is a subclass of int
+
+
+def malformed_fields(result: object) -> list[str]:
+    """Fixed names of the fields that make an adapter's result unusable (empty = well formed).
+
+    Nothing from the adapter is read except through isinstance/type checks, and no value is
+    ever returned, so the names are safe to log.
+    """
+    if not isinstance(result, ProviderResult):
+        return ["result"]
+    if not isinstance(result.outcome, Outcome):
+        return ["outcome"]
+    if result.outcome is not Outcome.SUCCESS:
+        return []
+    bad = []
+    if not isinstance(result.text, str):
+        bad.append("text")
+    if not _is_count(result.input_tokens):
+        bad.append("input_tokens")
+    if not _is_count(result.output_tokens):
+        bad.append("output_tokens")
+    return bad
+
+
+def loggable_reason(reason: object) -> str | None:
+    """None stays None; a known code is logged as is; anything else is "unrecognized"."""
+    if reason is None:
+        return None
+    return reason if isinstance(reason, str) and reason in REASONS else "unrecognized"
 
 
 class GenerateOutcome(enum.Enum):
@@ -88,6 +121,13 @@ class GenerateService:
 
         started = time.monotonic()
         result = await self._call(self._providers[spec.provider], provider_request)
+        if result.outcome is Outcome.SUCCESS and self._usage_over_bound(
+            request_id, command, result
+        ):
+            # Usage above the bound is not trustworthy. Unknown, not failed (it may have been
+            # billed), no output returned, and no retry. The numeric evidence is in the
+            # warning events above; how to account for it is designed with the ledger.
+            result = ProviderResult(Outcome.UNKNOWN, reason="adapter_invalid_result")
         log.info(
             "provider_call",
             request_id=request_id,
@@ -96,9 +136,11 @@ class GenerateService:
             provider=spec.provider,
             model=command.model,
             outcome=result.outcome.value,
-            reason=result.reason,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
+            reason=loggable_reason(result.reason),
+            # Counts only if they are valid ones: a FAILED/UNKNOWN result is not validated
+            # further, so its token fields could hold anything.
+            input_tokens=result.input_tokens if _is_count(result.input_tokens) else None,
+            output_tokens=result.output_tokens if _is_count(result.output_tokens) else None,
             duration_ms=round((time.monotonic() - started) * 1000),
         )
 
@@ -130,8 +172,36 @@ class GenerateService:
             # Exception type only: messages and tracebacks can carry request data.
             log.warning("provider_adapter_misbehaved", reason=reason, error_type=type(exc).__name__)
             return ProviderResult(Outcome.UNKNOWN, reason=reason)
-        if not isinstance(result, ProviderResult) or (
-            result.outcome is Outcome.SUCCESS and result.text is None
-        ):
+        bad = malformed_fields(result)
+        if bad:
+            # Unknown, never failed (the call may have been billed) and never a success with
+            # missing usage. Field names only: no value from the adapter is logged.
+            log.warning("provider_result_invalid", fields=bad)
             return ProviderResult(Outcome.UNKNOWN, reason="adapter_invalid_result")
         return result
+
+    @staticmethod
+    def _usage_over_bound(
+        request_id: str, command: GenerateCommand, result: ProviderResult
+    ) -> bool:
+        """True if well-formed usage exceeds a bound. Each breach is logged (counts only),
+        so both can be reported for one request."""
+        over = False
+        if result.output_tokens > command.max_output_tokens:
+            over = True
+            log.warning(
+                "provider_usage_over_cap",
+                request_id=request_id,
+                output_tokens=result.output_tokens,
+                max_output_tokens=command.max_output_tokens,
+            )
+        input_bytes = len(command.input.encode("utf-8"))
+        if result.input_tokens > input_bytes:  # the R1/mock bound; R2 revisits it per provider
+            over = True
+            log.warning(
+                "provider_usage_over_bound",
+                request_id=request_id,
+                input_tokens=result.input_tokens,
+                input_bytes=input_bytes,
+            )
+        return over

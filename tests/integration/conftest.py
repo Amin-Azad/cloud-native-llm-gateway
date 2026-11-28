@@ -7,8 +7,6 @@ the repo's .env as fallback. Error messages name user/host/port/database, never 
 
 from __future__ import annotations
 
-import io
-import logging
 import os
 import subprocess
 import sys
@@ -29,7 +27,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from llm_gateway.auth import generate_key
 from llm_gateway.config import Settings
-from llm_gateway.log import configure_logging
 from llm_gateway.main import create_app
 from llm_gateway.providers import MockProvider, ProviderRequest
 from tests.conftest import REPO_ROOT
@@ -220,16 +217,29 @@ class SpyProvider:
         return await self._inner.generate(request)
 
 
+class FixedResultProvider:
+    """Returns one scripted result (even a malformed one) and records every call."""
+
+    def __init__(self, result) -> None:
+        self.calls: list[ProviderRequest] = []
+        self._result = result
+
+    async def generate(self, request: ProviderRequest):
+        self.calls.append(request)
+        return self._result
+
+
 @pytest.fixture
 def make_gateway(pg: PgUrls, repo_config_dir, clean_api_keys):
     """Factory: the real app against the real test database, with the mock provider wrapped
-    in a spy. `make_gateway("fail")` picks the mock behaviour. `repo_config_dir` is the repo's
-    example config."""
+    in a spy. `make_gateway("fail")` picks the mock behaviour; `make_gateway(provider=...)`
+    injects any object with `generate` and `calls`. `repo_config_dir` is the repo's example
+    config."""
     stack = ExitStack()
 
-    def _make(behavior: str = "success"):
+    def _make(behavior: str = "success", provider=None):
         settings = Settings(_env_file=None, database_url=pg.runtime, config_dir=repo_config_dir)
-        spy = SpyProvider(behavior)
+        spy = provider if provider is not None else SpyProvider(behavior)
         app = create_app(settings, providers={"mock": spy})
         client = stack.enter_context(TestClient(app))
         return SimpleNamespace(app=app, client=client, spy=spy, config=app.state.gateway_config)
@@ -241,14 +251,6 @@ def make_gateway(pg: PgUrls, repo_config_dir, clean_api_keys):
 @pytest.fixture
 def gateway(make_gateway):
     return make_gateway()
-
-
-@pytest.fixture
-def log_stream():
-    stream = io.StringIO()
-    configure_logging("DEBUG", stream=stream)
-    yield stream
-    logging.getLogger().handlers.clear()
 
 
 @pytest.fixture

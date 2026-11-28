@@ -12,18 +12,10 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 from llm_gateway.config import Settings
-from llm_gateway.log import REDACTED, configure_logging
+from llm_gateway.log import REDACTED
 from llm_gateway.main import create_app
 
 SECRET = "TOP-SECRET-MARKER-7f3a"
-
-
-@pytest.fixture
-def log_stream() -> io.StringIO:
-    stream = io.StringIO()
-    configure_logging("DEBUG", stream=stream)
-    yield stream
-    logging.getLogger().handlers.clear()
 
 
 def _lines(stream: io.StringIO) -> list[dict]:

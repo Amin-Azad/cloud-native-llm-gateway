@@ -70,9 +70,35 @@ orchestrator does not trust adapters to behave: an adapter that raises an `Excep
 past its timeout plus a short grace period, or returns an invalid result is recorded as
 `unknown`, never `failed`, because the call may have been sent and billed. Only `Exception`
 is caught: `asyncio.CancelledError` (client disconnect, shutdown) propagates and is never
-turned into a response. The provider is called at most once per request. The registry
-`provider: value -> adapter` is built in `main.py`, and the service refuses to start if a
-model names a provider with no adapter.
+turned into a response. The provider is called at most once per request.
+
+*Adapter contract.* An adapter is fully async: it makes no blocking calls, because a blocking
+call stalls the event loop and nothing can cut it off. It must not suppress
+`asyncio.CancelledError`. It must set its own client timeout below
+`provider_timeout_seconds`. The orchestrator's `wait_for` (timeout plus a short grace period)
+is a backstop, not a hard deadline: an adapter that blocks the loop or swallows cancellation
+defeats it, and the orchestrator cannot detect that, so the timeout is then not guaranteed.
+
+*Result validation.* The orchestrator validates the whole `ProviderResult` before it uses or
+logs any field. It must be a `ProviderResult` with an `Outcome` member, and a `success` must
+carry a `str` text and `input_tokens` and `output_tokens` that are `int` (not `bool`) and
+`>= 0`. A malformed result becomes `unknown` with reason `adapter_invalid_result`, logged
+as `provider_result_invalid` with fixed field names and never values. It is never `failed`
+(the call may have been billed) and never a success with missing usage. A `reason` outside
+the closed set in `providers/base.py` is logged as `unrecognized`.
+
+*Over-bound usage.* A well-formed `success` whose `output_tokens` exceed `max_output_tokens`,
+or whose `input_tokens` exceed the UTF-8 byte length of the input (the R1/mock bound; R2
+revisits it per provider), is not trusted: it becomes `unknown` with reason
+`adapter_invalid_result`. No output is returned, it is never `failed`, and the provider is
+not retried. Each breach is logged as `provider_usage_over_cap` or `provider_usage_over_bound`
+(counts only) as diagnostic evidence. A result exactly at a bound stays `succeeded`. How to
+account for the cost of over-bound usage, and how to reconcile it, is not decided here: it
+is designed with the ledger, and a retained reservation does not necessarily cover such a
+charge.
+
+*Registry.* The registry `provider: value -> adapter` is built in `main.py`, and the service
+refuses to start if a model names a provider with no adapter.
 
 **No business-specific logic.** The core knows only tenants, applications, models, budgets
 and requests. A consumer's domain (products, documents) lives only in its own code and prompt
