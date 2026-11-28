@@ -1,0 +1,6 @@
+Meeting notes, synthetic example. The team reviewed the quarterly plan for the customer help
+centre. Three topics came up. First, article search is slow when a query has many words, so
+the team will test a shorter index. Second, the weekly newsletter will move from Monday to
+Thursday, because Monday opens were low. Third, two articles about password resets overlap and
+will be merged into one. Owners were assigned for each item, and the next review is in two
+weeks.
