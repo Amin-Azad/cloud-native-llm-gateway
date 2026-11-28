@@ -35,7 +35,7 @@ from datetime import datetime
 import structlog
 
 from llm_gateway.auth import Principal
-from llm_gateway.config import ConfigError, GatewayConfig
+from llm_gateway.config import ConfigError, GatewayConfig, ModelSpec, TenantSpec
 from llm_gateway.idempotency import payload_hash
 from llm_gateway.ledger import (
     Breach,
@@ -200,7 +200,16 @@ class GenerateService:
             return self._replay_result(dup.record)
         return await self._call_and_settle(command, spec, reservation, cap, request_id)
 
-    async def _reserve(self, command, spec, tenant, cap, input_bytes, request_id, key):
+    async def _reserve(
+        self,
+        command: GenerateCommand,
+        spec: ModelSpec,
+        tenant: TenantSpec,
+        cap: int,
+        input_bytes: int,
+        request_id: str,
+        key: str | None,
+    ) -> Reservation:
         return await self._ledger.reserve(
             ReserveCommand(
                 request_id=request_id,
@@ -255,7 +264,12 @@ class GenerateService:
         )
 
     async def _call_and_settle(
-        self, command: GenerateCommand, spec, reservation: Reservation, cap: int, request_id: str
+        self,
+        command: GenerateCommand,
+        spec: ModelSpec,
+        reservation: Reservation,
+        cap: int,
+        request_id: str,
     ) -> GenerateResult:
         provider_request = ProviderRequest(
             model=command.model,  # R2: spec.provider_model (the deployment name)

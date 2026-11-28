@@ -6,6 +6,7 @@ PostgreSQL; these tests fail, not skip, when it is unreachable.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 
 import psycopg
@@ -216,6 +217,28 @@ async def _hold_key(pg, key, idem, digest, period, then):
     return conn
 
 
+async def _wait_until_blocked_by(pg, holder, seconds: float = 10) -> None:
+    """Return once some backend is waiting on a lock held by `holder` (observed through
+    pg_blocking_pids on a separate runtime-role connection), or fail after `seconds`. This
+    replaces a fixed sleep: it proves the reserve IS blocked, and it returns as soon as it is."""
+    cur = await holder.execute("SELECT pg_backend_pid()")
+    (holder_pid,) = await cur.fetchone()
+    async with await psycopg.AsyncConnection.connect(
+        pg.runtime, connect_timeout=5, autocommit=True
+    ) as watcher:
+        deadline = time.monotonic() + seconds
+        while True:
+            cur = await watcher.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                (holder_pid,),
+            )
+            if (await cur.fetchone())[0] >= 1:
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError(f"no backend became blocked by the holder in {seconds}s")
+            await asyncio.sleep(0.02)
+
+
 def test_a_reserve_waits_for_a_key_held_by_an_open_transaction_then_replays_it(pg, insert_key):
     """Across a month boundary the two requests lock different period rows, so only the unique
     constraint can serialize them: the second INSERT must wait for the first's COMMIT."""
@@ -227,7 +250,7 @@ def test_a_reserve_waits_for_a_key_held_by_an_open_transaction_then_replays_it(p
         holder = await _hold_key(pg, key, "k1", HASH_A, old, None)
         try:
             task = asyncio.ensure_future(ledger.reserve(command(key, "k1", HASH_A)))
-            await asyncio.sleep(0.7)  # a free reserve takes milliseconds: it is blocked
+            await _wait_until_blocked_by(pg, holder)
             assert not task.done(), "the reserve did not wait for the open transaction"
             await holder.commit()
             with pytest.raises(IdempotentReplay) as info:
@@ -251,7 +274,7 @@ def test_a_reserve_waiting_on_a_key_proceeds_if_the_holder_rolls_back(pg, insert
         holder = await _hold_key(pg, key, "k1", HASH_A, old, None)
         try:
             task = asyncio.ensure_future(ledger.reserve(command(key, "k1", HASH_A)))
-            await asyncio.sleep(0.7)
+            await _wait_until_blocked_by(pg, holder)
             assert not task.done(), "the reserve did not wait for the open transaction"
             await holder.rollback()
             return await asyncio.wait_for(task, timeout=10)
@@ -273,7 +296,7 @@ def test_the_different_hash_wait_ends_in_reused_whatever_the_holders_state(pg, i
         holder = await _hold_key(pg, key, "k1", HASH_A, old, None)
         try:
             task = asyncio.ensure_future(ledger.reserve(command(key, "k1", HASH_B)))
-            await asyncio.sleep(0.7)
+            await _wait_until_blocked_by(pg, holder)
             assert not task.done()
             await holder.commit()
             with pytest.raises(IdempotencyKeyReused):  # the holder is still `reserved`

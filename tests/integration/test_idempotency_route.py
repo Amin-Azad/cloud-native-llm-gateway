@@ -237,7 +237,8 @@ def test_a_request_rejected_before_any_reservation_stores_nothing_so_its_key_is_
 
 
 def test_a_402_stores_nothing_so_the_key_is_reusable(gateway, insert_key, pg):
-    gateway.check_invariants = False
+    # The seed moves the counters exactly as a real settled request would, so the counter
+    # invariant stays enabled (teardown proves the 402 left no counter behind).
     key = insert_key(RETAIL_APP, RETAIL_TENANT)
     seed_keyed_request(  # fills the budget with an unrelated request
         pg, key, RETAIL_TENANT, RETAIL_APP, current_period(pg),
@@ -407,9 +408,10 @@ def test_a_replay_reports_the_stored_pricing_version_not_the_current_one(gateway
     assert post(gateway, key).json()["cost"]["pricing_version"] == "old-2025-01"
 
 
-def test_a_removed_model_still_gets_403_before_the_replay(gateway, insert_key, pg):
-    # Validation and allowlist checks always run first (docs/api/v1.md): a retry after the
-    # tenant lost a model gets 403 even though the original request ran and was billed.
+def test_the_allowlist_runs_before_the_key_lookup(gateway, insert_key, pg):
+    # Validation and allowlist checks always run first (docs/api/v1.md): a request that reuses
+    # a billed key with a model the tenant may not use gets 403, not a replay or a 409. (It
+    # sends a different model, so it pins the check order, not a config change.)
     key = insert_key(DOCS_APP, DOCS_TENANT)  # demo-docs allows only mock-small
     first = post(gateway, key, {**BODY, "model": "mock-small"})
     assert first.status_code == 200

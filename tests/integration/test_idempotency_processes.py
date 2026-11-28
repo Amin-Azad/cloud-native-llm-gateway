@@ -11,27 +11,22 @@ This is NOT Prompt 1.7's budget stress test.
 
 from __future__ import annotations
 
-import os
-import socket
-import subprocess
 import sys
 import threading
-import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
 
-from tests.conftest import REPO_ROOT
 from tests.integration.conftest import RETAIL_APP, RETAIL_TENANT
+from tests.integration.gateway_harness import STEP_SECONDS, Gateways
+from tests.integration.gateway_harness import call_lines as _call_lines
 from tests.integration.ledger_support import all_requests, counter_mismatches, counters
 from tests.integration.test_ledger_concurrency import run_workers
 
 WORKER = [sys.executable, "-m", "tests.integration.idempotency_worker"]
 KEYS = 10
-STARTUP_SECONDS = 30
-STEP_SECONDS = 20  # each single wait below
 
 
 # --------------------------------------------------------------------------- worker processes
@@ -97,91 +92,11 @@ def test_two_processes_sending_different_payloads_for_one_key_get_one_success_an
 # --------------------------------------------------------------------------- gateway processes
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-class Gateways:
-    """Two real gateway processes on free ports. Started lazily, killed in `close`."""
-
-    def __init__(self, pg, tmp_path) -> None:
-        self.tmp = tmp_path
-        self.call_log = tmp_path / "provider-calls.log"
-        self.release = tmp_path / "release"
-        self.procs: list[tuple[subprocess.Popen, object, object, int]] = []
-        for i in range(2):
-            self._start(pg, i)
-        self.urls = [f"http://127.0.0.1:{port}" for *_x, port in self.procs]
-
-    def _start(self, pg, i: int) -> None:
-        port = _free_port()
-        env = {
-            "PATH": os.environ["PATH"],
-            "LLMGW_DATABASE_URL": pg.runtime,
-            "LLMGW_CONFIG_DIR": str(REPO_ROOT / "config"),
-            "LLMGW_HOST": "127.0.0.1",
-            "LLMGW_PORT": str(port),
-            "LLMGW_LOG_LEVEL": "WARNING",
-            "GATE_CALL_LOG": str(self.call_log),
-            "GATE_RELEASE_FILE": str(self.release),
-        }
-        out, err = self.tmp / f"gw{i}.out", self.tmp / f"gw{i}.err"
-        with open(out, "wb") as o, open(err, "wb") as e:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "tests.integration.gateway_launcher"],
-                cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e,
-            )  # fmt: skip
-        self.procs.append((proc, out, err, port))
-
-    def wait_ready(self) -> None:
-        deadline = time.monotonic() + STARTUP_SECONDS
-        for (proc, out, err, _port), url in zip(self.procs, self.urls):
-            while True:
-                if proc.poll() is not None:
-                    pytest.fail(f"gateway exited early (code {proc.returncode}): {_tail(err)!r}")
-                try:
-                    if httpx.get(f"{url}/readyz", timeout=2).status_code == 200:
-                        break
-                except httpx.HTTPError:
-                    pass
-                if time.monotonic() > deadline:
-                    pytest.fail(f"gateway at {url} not ready after {STARTUP_SECONDS}s: {_tail(err)!r}")
-                time.sleep(0.1)
-
-    def close(self) -> None:
-        for proc, *_ in self.procs:
-            if proc.poll() is None:
-                proc.kill()
-        for proc, *_ in self.procs:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL cannot be ignored
-                pass
-
-    def calls(self) -> int:
-        return _call_lines(self.call_log)
-
-    def wait_until(self, what: str, done) -> None:
-        deadline = time.monotonic() + STEP_SECONDS
-        while not done():
-            if time.monotonic() > deadline:
-                pytest.fail(f"timed out after {STEP_SECONDS}s waiting for {what}")
-            time.sleep(0.02)
-
-
-def _tail(path, size: int = 600) -> str:
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        f.seek(max(0, f.tell() - size))
-        return f.read().decode("utf-8", errors="replace").strip()
-
-
 @pytest.fixture
 def gateways(pg, tmp_path, insert_key):
-    gws = Gateways(pg, tmp_path)
+    gws = Gateways(pg, tmp_path)  # starts nothing
     try:
+        gws.start()
         gws.wait_ready()
         yield gws
     finally:
