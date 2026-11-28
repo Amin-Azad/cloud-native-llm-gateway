@@ -1,0 +1,207 @@
+# CI for llm-gateway. How it works and why: docs/ci.md.
+#
+# Three jobs, each a required status check once branch protection exists: static, test,
+# image-scan. No job has an `if:` and the workflow has no path filters, so none of them can be
+# skipped. No stored secrets are used (the test job generates ephemeral database credentials per
+# run). Nothing is pushed anywhere.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Trivy 0.76.2 (released 2026-11-05). Pinned by digest. The digest is signed by Trivy's own
+  # release workflow; how that was verified is in docs/ci.md. Bump version and digest together.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+jobs:
+  static:
+    name: static
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install ruff (version pinned in constraints.txt)
+        run: python -m pip install -c constraints.txt ruff
+      - name: Lint (same command and scope as local)
+        run: ruff check .
+      - name: Examples compile (nothing is run, no key is needed)
+        run: |
+          python -m py_compile examples/product-description/describe.py
+          node --check examples/document-summary/summarise.mjs
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install (same as the local .venv)
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -c constraints.txt -e ".[dev]"
+          .venv/bin/python -m pip check
+
+      # A `services:` container would start before this step (so it could not use credentials
+      # generated here) and before checkout (so docker/postgres/initdb would not exist yet).
+      # Hence docker run, with the same image digest and the same initdb script as compose.yaml.
+      - name: Start PostgreSQL 17 with random credentials
+        run: |
+          set -euo pipefail
+          umask 077
+          image=$(sed -n 's/^ *image: *\(postgres:17-alpine@sha256:[0-9a-f]\{64\}\) *$/\1/p' compose.yaml)
+          if [ -z "$image" ]; then
+            echo "::error::no pinned postgres:17-alpine image found in compose.yaml"
+            exit 1
+          fi
+          gen() { python3 -c 'import secrets; print(secrets.token_hex(24))'; }
+          POSTGRES_PASSWORD=$(gen)
+          LLMGW_MIGRATOR_PASSWORD=$(gen)
+          LLMGW_APP_PASSWORD=$(gen)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$LLMGW_MIGRATOR_PASSWORD"
+          echo "::add-mask::$LLMGW_APP_PASSWORD"
+          # Exported so that `docker run -e NAME` (no value) reads them: nothing in argv.
+          export POSTGRES_PASSWORD LLMGW_MIGRATOR_PASSWORD LLMGW_APP_PASSWORD
+          docker run -d --name pg -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_DB=postgres \
+            -e POSTGRES_PASSWORD -e LLMGW_MIGRATOR_PASSWORD -e LLMGW_APP_PASSWORD \
+            -v "$PWD/docker/postgres/initdb:/docker-entrypoint-initdb.d:ro" \
+            "$image" > /dev/null
+          # The image's temporary init server listens on the unix socket only, so a TCP
+          # pg_isready succeeds only after the initdb scripts have finished.
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec pg pg_isready -q -h 127.0.0.1 -U postgres -d postgres; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" != 1 ]; then
+            echo "::error::PostgreSQL did not become ready within 120 s"
+            exit 1
+          fi
+          sql() { docker exec pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -tAc "$1"; }
+          [ "$(sql "SELECT count(*) FROM pg_database WHERE datname = 'llm_gateway_test'")" = 1 ] \
+            || { echo "::error::database llm_gateway_test does not exist"; exit 1; }
+          [ "$(sql "SELECT count(*) FROM pg_roles WHERE rolname IN ('llm_gateway_app','llm_gateway_migrator')")" = 2 ] \
+            || { echo "::error::a restricted role is missing"; exit 1; }
+          [ "$(sql "SELECT count(*) FROM pg_roles WHERE rolname IN ('llm_gateway_app','llm_gateway_migrator') AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)")" = 0 ] \
+            || { echo "::error::a restricted role has an elevated attribute"; exit 1; }
+          port=$(docker port pg 5432/tcp | head -n 1 | sed 's/.*://')
+          {
+            echo "LLMGW_TEST_DATABASE_URL=postgresql://llm_gateway_app:${LLMGW_APP_PASSWORD}@127.0.0.1:${port}/llm_gateway_test"
+            echo "LLMGW_TEST_MIGRATION_DATABASE_URL=postgresql://llm_gateway_migrator:${LLMGW_MIGRATOR_PASSWORD}@127.0.0.1:${port}/llm_gateway_test"
+          } > "$RUNNER_TEMP/pg.env"
+          echo "PostgreSQL ready on 127.0.0.1:${port}; roles and llm_gateway_test exist"
+
+      - name: Verify authenticated TCP connections as both restricted roles
+        run: |
+          set -euo pipefail
+          set -a; . "$RUNNER_TEMP/pg.env"; set +a
+          .venv/bin/python -I - <<'PY'
+          import os
+          import sys
+
+          import psycopg
+          from psycopg.conninfo import make_conninfo
+
+          CHECKS = (
+              ("LLMGW_TEST_DATABASE_URL", "llm_gateway_app"),
+              ("LLMGW_TEST_MIGRATION_DATABASE_URL", "llm_gateway_migrator"),
+          )
+          for var, role in CHECKS:
+              url = os.environ[var]
+              try:
+                  with psycopg.connect(url, connect_timeout=5) as conn:
+                      who = conn.execute("SELECT current_user, current_database()").fetchone()
+              except psycopg.Error as exc:
+                  sys.exit(f"{role}: authenticated connection failed ({type(exc).__name__})")
+              if who != (role, "llm_gateway_test"):
+                  sys.exit(f"{role}: connected as {who[0]} to {who[1]}")
+              try:
+                  psycopg.connect(make_conninfo(url, password="not-the-password"), connect_timeout=5)
+              except psycopg.OperationalError:
+                  pass
+              else:
+                  sys.exit(f"{role}: a connection with a wrong password was accepted")
+              print(f"{role}: password login to llm_gateway_test works; a wrong password is refused")
+          PY
+
+      # pytest is the last command of this step, so the step's status IS pytest's exit status.
+      - name: Full suite (pytest -q -rs, exactly as local)
+        run: |
+          set -a; . "$RUNNER_TEMP/pg.env"; set +a
+          .venv/bin/pytest -q -rs --junitxml="$RUNNER_TEMP/junit.xml" -o junit_logging=no
+
+      # Separate step, so a failing pytest is never masked and the gate still reports.
+      - name: Gate - complete, zero skipped, zero failed
+        if: ${{ !cancelled() }}
+        run: python3 -I scripts/ci_check_junit.py "$RUNNER_TEMP/junit.xml"
+
+      # Fixed-format facts only. The PostgreSQL log is never printed, not even filtered: a filter
+      # cannot guarantee that sensitive content is excluded.
+      - name: PostgreSQL diagnostics (failure only)
+        if: ${{ failure() }}
+        run: |
+          docker inspect -f 'container state={{.State.Status}} exit_code={{.State.ExitCode}}' pg || true
+          docker exec pg pg_isready -h 127.0.0.1 -U postgres -d postgres || true
+
+      # -v also removes the container's anonymous volume. Only ever for this job's own `pg`.
+      - name: Cleanup (container and its volume, credentials file, raw JUnit file)
+        if: ${{ always() }}
+        run: |
+          docker rm -fv pg > /dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/pg.env" "$RUNNER_TEMP/junit.xml"
+
+  image-scan:
+    name: image-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image (not pushed)
+        run: |
+          docker build -t llm-gateway:ci .
+          docker save llm-gateway:ci -o "$RUNNER_TEMP/image.tar"
+      - name: Download the Trivy vulnerability database (3 attempts, then fail)
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          for attempt in 1 2 3; do
+            if docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" \
+                 image --download-db-only --no-progress; then
+              exit 0
+            fi
+            sleep $((attempt * 20))
+          done
+          echo "::error::Trivy DB download failed 3 times; nothing was scanned, failing closed"
+          exit 1
+      - name: Scan - any fixable HIGH or CRITICAL finding fails the job
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+            -v "$RUNNER_TEMP/image.tar:/scan/image.tar:ro" "$TRIVY_IMAGE" \
+            image --input /scan/image.tar --skip-db-update --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress

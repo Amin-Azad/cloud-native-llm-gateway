@@ -17,6 +17,17 @@ ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1
 RUN groupadd --system --gid 10001 gateway \
  && useradd --system --uid 10001 --gid gateway --no-create-home --shell /usr/sbin/nologin gateway
+# Targeted security patch: CVE-2026-124851 (zstd, DSA-6657-1). The pinned base image still ships
+# libzstd1 1.5.7+dfsg-1; Debian's fix is only in trixie-security. Upgrades this one package to
+# exactly the fixed version (no other package changes) and removes the APT lists in the same
+# layer. The build now needs the Debian archive, and fails loudly if that exact version leaves
+# it. REMOVE this step when the base-image digest above ships libzstd1 >= 1.5.7+dfsg-1+deb13u1;
+# review it at every base-image bump. (If the base ships a NEWER version, apt refuses the
+# downgrade and the build fails; if it ships exactly this version, the step is a silent no-op.)
+# See docs/ci.md.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends --only-upgrade libzstd1=1.5.7+dfsg-1+deb13u1 \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /opt/venv /opt/venv
 COPY alembic.ini ./
