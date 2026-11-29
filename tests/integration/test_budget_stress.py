@@ -41,6 +41,17 @@ Pool and timeouts the test relies on (all set explicitly in the gateway environm
     test's. Any 503, 5xx, timeout or other status fails the test.
   - ordering of bounds: pile-up wait (5 s) < pool wait (10 s) < other test deadlines (20 s)
     < provider gate (100 s) < HTTP client (110 s) < gateway provider timeout (120 s).
+  - database waits (F2): the runtime defaults (lock 2 s, statement 10 s) would end this test's
+    deliberately held lock with 503s, so the gateways run with lock 15 s / statement 30 s
+    (DB_LOCK_TIMEOUT_MS / DB_STATEMENT_TIMEOUT_MS below). Why those values: the pile-up is
+    released within 5 s of the lock being taken, so no queued reserve should wait anywhere near
+    15 s (10 s of margin). (The pool wait and the lock wait happen at different stages of a
+    request, so neither is claimed to end before the other.) 30 s is above this test's own 20 s
+    internal deadline (TEST_DEADLINE); it is below the provider gate (100 s), the HTTP client
+    (110 s) and the gateway provider timeout (120 s), which are separate bounds. The larger
+    settings preserve the deliberately prolonged contention this test is built around. How this
+    exact scenario behaves under the runtime defaults was NOT measured. The timeouts themselves
+    are exercised by their own tests (test_db_timeouts.py), with short values.
   - LLMGW_AUTH_CONCURRENCY=16 (production default 2) so the per-process Argon2 semaphore does
     not throttle requests into reserve one or two at a time and hide a missing lock.
 
@@ -93,6 +104,8 @@ B_LIMIT = 5_000_000
 PILEUP_SECONDS = 5  # how long to wait for the requests to pile up behind the held lock
 MIN_BLOCKED = 12  # backends that must be queued behind the held lock before it is released
 POOL_TIMEOUT = 10  # gateway LLMGW_DB_POOL_TIMEOUT_SECONDS
+DB_LOCK_TIMEOUT_MS = 15_000  # gateway LLMGW_DB_LOCK_TIMEOUT_MS (runtime default 2000)
+DB_STATEMENT_TIMEOUT_MS = 30_000  # gateway LLMGW_DB_STATEMENT_TIMEOUT_MS (runtime default 10000)
 TEST_DEADLINE = 20  # every other wait inside the test
 GATE_MAX_SECONDS = 100  # the provider's own gate timeout
 CLIENT_TIMEOUT = 110  # httpx, per request
@@ -325,6 +338,8 @@ def test_fifty_parallel_requests_never_exceed_the_budget_and_do_not_disturb_anot
             "LLMGW_DB_POOL_MAX_SIZE": "10",
             "LLMGW_DB_POOL_TIMEOUT_SECONDS": str(POOL_TIMEOUT),
             "LLMGW_DB_CONNECT_TIMEOUT_SECONDS": "3",
+            "LLMGW_DB_LOCK_TIMEOUT_MS": str(DB_LOCK_TIMEOUT_MS),
+            "LLMGW_DB_STATEMENT_TIMEOUT_MS": str(DB_STATEMENT_TIMEOUT_MS),
             "LLMGW_AUTH_CONCURRENCY": "16",
             "GATE_ONLY_INPUT": A_INPUT,
             "GATE_MAX_SECONDS": str(GATE_MAX_SECONDS),
