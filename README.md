@@ -285,9 +285,11 @@ For writing your own client, see [`docs/integration.md`](docs/integration.md).
 
 ## Testing and verification
 
-**Test collection** at the current baseline: **717 tests**, of which **432 are unit tests**
+**Test collection** at the current baseline: **725 tests**, of which **440 are unit tests**
 and **285 are integration tests** (`pytest --collect-only`). The concurrency tests are a subset
-of the integration tests.
+of the integration tests. The previous baseline was 717 tests (432 unit); the 8 added tests
+cover the CI gate's minimum-count check. The results table below was recorded at that earlier
+717-test baseline and is kept as it was.
 
 **What the tests run against**
 - The integration tests use a real PostgreSQL 17. They **fail, they do not skip**, when the
@@ -355,8 +357,11 @@ cannot delay other tenants (see the limitations), and it does not cover a real p
 - `image-scan`: builds the Docker image (not pushed) and scans it with Trivy.
 - **JUnit gate.** It fails on a missing or unparseable result file, an empty run, any skipped
   (including xfail), failed or errored test, or a test count that disagrees with the cases in
-  the file. It does **not** check that an expected number of tests ran, so deleting tests would
-  not fail it. A minimum-count check is planned.
+  the file. It also requires a minimum number of passing tests (`--min-tests`, a required
+  argument set by hand in the workflow, currently 725). Deleting tests fails CI when the
+  passing count falls below that configured minimum. The floor is a tripwire, not proof that every intended test ran: replacing a test
+  with a trivial one still passes, and the number has to be raised by hand when tests are added.
+  The runs in the table below were made before this check existed.
 - **Trivy scope.** The scan covers known vulnerabilities (`--scanners vuln`) of severity HIGH
   and CRITICAL, **fixable ones only** (`--ignore-unfixed`), in the operating-system and Python
   packages of the built image. It does not scan for secrets or misconfiguration. A clean result
@@ -490,10 +495,12 @@ These are known and not yet fixed, unless stated otherwise.
 - **Branch protection is pending.** No required status checks are configured, so passing CI is
   not enforced before merging. The repository is private, and the required-check setup is
   planned before any public release.
-- The JUnit gate does not check an expected test count (see above). The image scan depends on a
-  live vulnerability database and on Debian's security repository at build time. Dependency
-  pins in `constraints.txt` have no hashes, and the Node.js version used for the syntax check in
-  CI is not pinned.
+- The JUnit gate's minimum test count is a hand-maintained number (see above). The image scan
+  depends on a live vulnerability database and on Debian's security repository at build time.
+  The Dockerfile no longer pins a BuildKit frontend, so the frontend version depends on the
+  builder that runs the build, and the build is not fully reproducible. Dependency pins in
+  `constraints.txt` have no hashes, and the Node.js version used for the syntax check in CI is
+  not pinned.
 
 ## Documentation
 

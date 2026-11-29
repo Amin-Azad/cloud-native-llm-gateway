@@ -2,7 +2,7 @@
 
 Hand-written XML covers every rejection reason; two end-to-end tests feed the gate the real
 JUnit file that pytest writes (one clean run, one with a skip) and run it as the workflow does
-(`python -I scripts/ci_check_junit.py FILE`).
+(`python -I scripts/ci_check_junit.py --min-tests N FILE`).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from tests.conftest import REPO_ROOT
 
 SCRIPT = REPO_ROOT / "scripts" / "ci_check_junit.py"
 SECRET = "SECRET-MARKER-5d1f"
+GATE = ["gate", "--min-tests", "1"]  # argv prefix for direct gate.main() calls
 
 
 def _load():
@@ -42,13 +43,17 @@ def suite(*cases: str, **attrs: object) -> str:
     return f'<?xml version="1.0"?><testsuites><testsuite name="pytest"{attributes}>{"".join(cases)}</testsuite></testsuites>'
 
 
-def run_gate(tmp_path: Path, xml: str | None):
+def run_gate(tmp_path: Path, xml: str | None, min_tests: int | str = 1):
+    """Run the gate as the workflow does. `--min-tests` is required by the script; the helper
+    defaults it to 1, which every passing fixture below satisfies, so a rejection test is not
+    decided by the floor."""
     path = tmp_path / "junit.xml"
     if xml is not None:
         path.write_text(xml)
     return subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(path)], capture_output=True, text=True, timeout=30
-    )
+        [sys.executable, "-I", str(SCRIPT), "--min-tests", str(min_tests), str(path)],
+        capture_output=True, text=True, timeout=30,
+    )  # fmt: skip
 
 
 # --------------------------------------------------------------------------- accepted
@@ -123,9 +128,54 @@ def test_missing_or_malformed_files_are_rejected(tmp_path, xml):
     assert "REJECTED" in proc.stderr
 
 
+# --------------------------------------------------------------------------- minimum count
+# `--min-tests N` is required. The comparison uses the passing test cases counted from the
+# elements, after every consistency check, never the `tests` attribute alone.
+
+
+def test_a_run_below_the_floor_is_rejected(tmp_path):
+    proc = run_gate(tmp_path, suite(PASS, PASS, tests=2), min_tests=3)
+    assert proc.returncode == 1
+    assert "only 2 test(s) passed; at least 3 are required" in proc.stderr
+    assert "tests=2 passed=2" in proc.stdout  # the usual counts line is unchanged
+
+
+@pytest.mark.parametrize("floor", [2, 1], ids=["equal-to-the-floor", "above-the-floor"])
+def test_a_run_at_or_above_the_floor_is_accepted(tmp_path, floor):
+    proc = run_gate(tmp_path, suite(PASS, PASS, tests=2), min_tests=floor)
+    assert proc.returncode == 0
+    assert "tests=2 passed=2" in proc.stdout
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-3"], ids=["not-a-number", "zero", "negative"])
+def test_the_floor_must_be_a_positive_integer(tmp_path, bad):
+    proc = run_gate(tmp_path, suite(PASS, tests=1), min_tests=bad)
+    assert proc.returncode == 2
+    assert "usage" in proc.stderr and "positive integer" in proc.stderr
+
+
+def test_the_floor_is_required(tmp_path):
+    path = tmp_path / "junit.xml"
+    path.write_text(suite(PASS, tests=1))
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), str(path)], capture_output=True, text=True, timeout=30
+    )
+    assert proc.returncode == 2
+    assert "usage" in proc.stderr and "--min-tests" in proc.stderr
+
+
+def test_failures_skips_and_errors_are_rejected_even_when_the_floor_is_met(tmp_path):
+    """Plenty of passing tests (floor 5, 6 present): the floor is satisfied, so each of these
+    runs is rejected for its own reason, never for the minimum."""
+    for bad, reason in ((SKIP, "skipped"), (FAIL, "failed"), (ERROR, "errored")):
+        proc = run_gate(tmp_path, suite(*[PASS] * 5, bad, tests=6), min_tests=5)
+        assert proc.returncode == 1 and reason in proc.stderr
+        assert "--min-tests" not in proc.stderr
+
+
 # --------------------------------------------------------------------------- structure
 
-TAG = "TAGNAME-MARKER-7c3e"  # an arbitrary tag name that must never be echoed
+TAG ="TAGNAME-MARKER-7c3e"  # an arbitrary tag name that must never be echoed
 
 
 @pytest.mark.parametrize(
@@ -228,7 +278,7 @@ def test_gate_accepts_the_junit_file_of_a_clean_pytest_run(tmp_path):
     code, junit = _pytest_junit(tmp_path, "def test_a():\n    pass\n\ndef test_b():\n    pass\n")
     assert code == 0
     assert gate.read_counts(junit) == gate.Counts(tests=2, passed=2, failed=0, errors=0, skipped=0)
-    assert gate.main(["gate", str(junit)]) == 0
+    assert gate.main(GATE + [str(junit)]) == 0
 
 
 def test_gate_rejects_a_pytest_run_that_exits_0_but_skipped_a_test(tmp_path):
@@ -237,13 +287,19 @@ def test_gate_rejects_a_pytest_run_that_exits_0_but_skipped_a_test(tmp_path):
     assert code == 0  # pytest itself is happy: exactly the case the gate exists for
     counts = gate.read_counts(junit)
     assert (counts.tests, counts.skipped) == (2, 1)
-    assert gate.main(["gate", str(junit)]) == 1
+    assert gate.main(GATE + [str(junit)]) == 1
 
 
 def test_gate_also_rejects_xfail_and_a_failed_run(tmp_path):
+    # Each source also holds one passing test (test_ok), so the floor of 1 is met and the run
+    # is rejected for the xfail / the failure, not for the minimum count.
     code, junit = _pytest_junit(
-        tmp_path, "import pytest\n\n@pytest.mark.xfail\ndef test_a():\n    assert False\n"
+        tmp_path,
+        "import pytest\n\ndef test_ok():\n    pass\n\n@pytest.mark.xfail\ndef test_a():\n"
+        "    assert False\n",
     )
-    assert code == 0 and gate.main(["gate", str(junit)]) == 1  # recorded as skipped
-    code, junit = _pytest_junit(tmp_path, "def test_a():\n    assert False\n")
-    assert code != 0 and gate.main(["gate", str(junit)]) == 1
+    assert code == 0 and gate.main(GATE + [str(junit)]) == 1  # recorded as skipped
+    code, junit = _pytest_junit(
+        tmp_path, "def test_ok():\n    pass\n\ndef test_a():\n    assert False\n"
+    )
+    assert code != 0 and gate.main(GATE + [str(junit)]) == 1
