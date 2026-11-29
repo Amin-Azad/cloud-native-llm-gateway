@@ -1,5 +1,5 @@
 # Example tenant for llm-gateway (R1, mock mode).
-# Generic on purpose: no dependency on NordicShop or any other application.
+# Generic on purpose: no dependency on any particular application.
 # No secrets in this file. API keys are created with the admin script and stored hashed.
 tenant_id: demo-retail
 display_name: Demo Retail Co

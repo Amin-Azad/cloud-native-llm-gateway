@@ -1,8 +1,8 @@
 """Helper PROCESS for the concurrency tests: run as `python -m tests.integration.settle_worker`.
 
-CLAUDE.md requires concurrency tests to use independent database connections and at least two
-gateway processes: each test starts two of these, every one with its own connection pool in
-its own OS process. The runtime-role URL arrives in the environment (never in argv). Each
+Concurrency tests must use independent database connections and at least two gateway
+processes: each test starts two of these, every one with its own connection pool in its own
+OS process. The runtime-role URL arrives in the environment (never in argv). Each
 process prints "ready", waits for the go-file, then does its work and prints one JSON line.
 
 Modes:

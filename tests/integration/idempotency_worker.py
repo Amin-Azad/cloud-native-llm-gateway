@@ -1,7 +1,7 @@
 """Helper PROCESS for the idempotency concurrency tests:
 `python -m tests.integration.idempotency_worker <mode> <go-file> ...`.
 
-Same protocol as settle_worker.py (CLAUDE.md: independent connections, at least two processes):
+Same protocol as settle_worker.py (independent connections, at least two processes):
 the runtime-role URL arrives in the environment, the process prints "ready", waits for the
 go-file (bounded), does its work and prints one JSON line.
 

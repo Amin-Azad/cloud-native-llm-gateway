@@ -147,9 +147,12 @@ The gateway tracks every tenant separately. After a run, ask for the usage of th
 python3 examples/product-description/describe.py --usage
 ```
 
-It shows `tenant_id: demo-retail`, the period, the limit and the spend. Then do the same with the
-other example (`examples/document-summary/`, tenant `demo-docs`, its own key): its numbers do
-not move when this example runs, and the reverse. Always clear a key you no longer need:
+It shows `tenant_id: demo-retail`, the period, the limit and the spend. The totals are
+**cumulative** for the tenant's current UTC month: they include every earlier request in that
+period, so compare the values before and after one run, not absolute numbers. Then do the same
+with the other example (`examples/document-summary/`, tenant `demo-docs`, its own key): its
+numbers do not move when this example runs, and the reverse. Always clear a key you no longer
+need:
 
 ```
 unset LLMGW_API_KEY
@@ -158,8 +161,15 @@ unset LLMGW_API_KEY
 ## Expected output
 
 Recorded from real runs of this client against the mock gateway in `docker compose`
-(2026-11-28, tenant `demo-retail`). These are verified results, not a verbatim terminal
-transcript (the raw output was not kept).
+(2026-11-28, tenant `demo-retail`), starting from a database with no earlier spend for that
+tenant in the period. These are verified results, not a verbatim terminal transcript (the raw
+output was not kept).
+
+What to expect in your own run: the result of one request is deterministic for identical input,
+model and configuration (the built-in spec with `mock-small` settles at 41 micro-USD). The tenant
+totals shown by `--usage` are cumulative for the current UTC month, so they match the figures
+below only on a database with no earlier spend for this tenant in the period. Do not reset the
+database to make them match: that deletes the ledger and every stored API key.
 
 | Step | Result |
 | --- | --- |
@@ -171,7 +181,7 @@ transcript (the raw output was not kept).
 | Oversized input | `input_too_large` (exit 15) |
 | Invalid credential | `unauthenticated` (exit 10) |
 
-Afterwards the tenant's ledger showed exactly one settled request, 41 micro-USD settled, zero
+On that fresh database, afterwards the tenant's ledger showed exactly one settled request, 41 micro-USD settled, zero
 reserved and zero uncertain, and it stayed that way while the Node example ran for the other
 tenant.
 

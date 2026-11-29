@@ -1,20 +1,19 @@
-# Only what the image needs is sent to the Docker daemon. Secrets and private files stay out.
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-.git/
-.github/
-.venv/
-.claude/
-CLAUDE.md
-docs/
-tests/
-examples/
-scripts/
-**/__pycache__/
+# Build-context allowlist: everything is excluded, then only what the Dockerfile COPYs is
+# re-included. Keep in sync with the COPY lines in Dockerfile.
+# Changing any rule here also requires changing DOCKERIGNORE_RULES in scripts/dev-env.sh and the
+# list in tests/unit/test_dev_env_check.py.
+# Limitation: any file placed inside a re-included directory (src, migrations, config) enters
+# the build context unless one of the exclude rules at the end matches it.
+*
+!pyproject.toml
+!constraints.txt
+!src
+!alembic.ini
+!migrations
+!config
+**/__pycache__
 **/*.pyc
-.pytest_cache/
-.coverage
-htmlcov/
+**/*.egg-info
+**/.env*
+**/*.pem
+**/*.key
