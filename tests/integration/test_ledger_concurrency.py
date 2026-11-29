@@ -1,4 +1,4 @@
-"""Concurrent settlement and lock ordering, with TWO independent OS processes (CLAUDE.md).
+"""Concurrent settlement and lock ordering, with TWO independent OS processes.
 
 Each worker is `tests/integration/settle_worker.py`: its own interpreter, its own connection
 pool, the runtime role. They are released together by a go-file so their transactions truly

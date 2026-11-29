@@ -2,7 +2,76 @@
 # Create a local .env with random passwords for the local PostgreSQL roles.
 # Refuses to overwrite an existing .env, and refuses to run unless .env is excluded from
 # both Git and the Docker build context.
+#
+#   scripts/dev-env.sh                              create .env
+#   scripts/dev-env.sh --check-dockerignore <file>  only validate <file>; touches nothing else
+#
+# Build-context guarantee: .dockerignore must contain exactly the rules in DOCKERIGNORE_RULES,
+# in that order. There is no pattern matching here, only an exact comparison, so any extra,
+# missing, duplicated or reordered rule is refused.
 set -euo pipefail
+
+# The ONLY rules .dockerignore may contain, in this order. A comment is a line whose FIRST
+# character is '#' (as in Docker); blank lines are ignored; nothing else is. To change
+# .dockerignore, change this list AND the list in tests/unit/test_dev_env_check.py.
+DOCKERIGNORE_RULES=(
+  '*'
+  '!pyproject.toml'
+  '!constraints.txt'
+  '!src'
+  '!alembic.ini'
+  '!migrations'
+  '!config'
+  '**/__pycache__'
+  '**/*.pyc'
+  '**/*.egg-info'
+  '**/.env*'
+  '**/*.pem'
+  '**/*.key'
+)
+
+# Exit 0 only if $1 holds exactly DOCKERIGNORE_RULES. Plain string comparison, no glob parsing.
+dockerignore_is_approved() {
+  local file=$1 dir line i
+  local -a got=()
+  [[ -f $file ]] || return 1
+  # BuildKit prefers a Dockerfile-specific ignore file over .dockerignore, which would bypass
+  # the allowlist. Refuse if one exists, including a dangling symbolic link.
+  dir=$(dirname -- "$file")
+  if [[ -e "$dir/Dockerfile.dockerignore" || -L "$dir/Dockerfile.dockerignore" ]]; then
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ ${line:0:1} == '#' ]]; then continue; fi
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    if [[ -z $line ]]; then continue; fi
+    got+=("$line")
+  done < "$file"
+  [[ ${#got[@]} -eq ${#DOCKERIGNORE_RULES[@]} ]] || return 1
+  for i in "${!DOCKERIGNORE_RULES[@]}"; do
+    [[ ${got[i]} == "${DOCKERIGNORE_RULES[i]}" ]] || return 1
+  done
+}
+
+if [[ ${1:-} == --check-dockerignore ]]; then
+  if [[ $# -ne 2 ]]; then
+    echo "usage: dev-env.sh --check-dockerignore <file>" >&2
+    exit 2
+  fi
+  if dockerignore_is_approved "$2"; then
+    echo "dev-env: .dockerignore matches the approved rules"
+    exit 0
+  fi
+  echo "dev-env: refusing: .dockerignore does not match the approved rules" >&2
+  exit 1
+fi
+if [[ $# -ne 0 ]]; then
+  echo "usage: dev-env.sh [--check-dockerignore <file>]" >&2
+  exit 2
+fi
+
 cd "$(dirname "$0")/.."
 
 if [[ -e .env ]]; then
@@ -13,8 +82,8 @@ if ! git check-ignore -q .env; then
   echo "dev-env: refusing: .env is not ignored by Git" >&2
   exit 1
 fi
-if ! grep -qx '\.env' .dockerignore; then
-  echo "dev-env: refusing: .env is not listed in .dockerignore" >&2
+if ! dockerignore_is_approved .dockerignore; then
+  echo "dev-env: refusing: .dockerignore does not match the approved rules (scripts/dev-env.sh)" >&2
   exit 1
 fi
 

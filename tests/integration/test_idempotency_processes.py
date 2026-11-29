@@ -1,4 +1,4 @@
-"""Concurrent duplicates across independent OS processes, on real PostgreSQL (CLAUDE.md: independent
+"""Concurrent duplicates across independent OS processes, on real PostgreSQL (independent
 database connections, at least two gateway processes).
 
 1. Two worker processes (GenerateService + Ledger, the 1.5 harness) race on the same keys.

@@ -162,6 +162,8 @@ node examples/document-summary/summarise.mjs --usage
 ```
 
 It shows `tenant_id: demo-docs`, the period, the limit ($0.50 = 500000 micro-USD) and the spend.
+The totals are **cumulative** for the tenant's current UTC month: they include every earlier
+request in that period, so compare the values before and after one run, not absolute numbers.
 Run it before and after a summary, and also run the Python example (`examples/product-description/`,
 tenant `demo-retail`, its own key): each tenant's numbers move only for its own requests. Always
 clear a key you no longer need:
@@ -173,13 +175,19 @@ unset LLMGW_API_KEY
 ## Expected output
 
 Recorded from one real run of this client against the mock gateway in `docker compose` (Node
-24, 2026-11-28, tenant `demo-docs`, bundled `sample.txt`). These are the verified results and
-exit codes, not a verbatim terminal transcript (the raw output was not kept). Your numbers
-should match, because the mock provider and the prices are deterministic.
+24, 2026-11-28, tenant `demo-docs`, bundled `sample.txt`), starting from a database with no
+earlier spend for that tenant in the period. These are the verified results and exit codes, not a
+verbatim terminal transcript (the raw output was not kept).
+
+What to expect in your own run: the result of one request is deterministic for identical input,
+model and configuration (`sample.txt` with `mock-small` settles at 103 micro-USD). The tenant
+totals shown by `--usage` are cumulative for the current UTC month, so they match the figures
+below only on a database with no earlier spend for this tenant in the period. Do not reset the
+database to make them match: that deletes the ledger and every stored API key.
 
 | Step | Exit | Result |
 | --- | --- | --- |
-| `--usage` before | 0 | no budget period yet: `budget_limit_micro_usd` and `available_micro_usd` are `null`, nothing spent (the period row is created by the first reservation) |
+| `--usage` before (fresh database only) | 0 | no budget period yet: `budget_limit_micro_usd` and `available_micro_usd` are `null`, nothing spent (the period row is created by the first reservation) |
 | Summary of `sample.txt` | 0 | budget becomes 500000 after the first reservation; `max_output_tokens=200` (tenant cap, not the default 256); 130 input and 25 output tokens; estimated 559, **settled 103** micro-USD, `cost.state` settled, pricing version `mock-2026-11` |
 | Same Idempotency-Key again | 23 | replay: no output, no new charge |
 | Same key, different file | 13 | `idempotency_key_reused` |
@@ -187,7 +195,7 @@ should match, because the mock provider and the prices are deterministic.
 | `LLMGW_MAX_OUTPUT_TOKENS=0` | 16 | `validation_error` |
 | File over 8000 bytes | 15 | `input_too_large` |
 | Well-formed but unknown key | 10 | `unauthenticated` |
-| `--usage` after | 0 | settled 103, one settled request, available 499897; unchanged by the replay and every rejection |
+| `--usage` after (fresh database only) | 0 | settled 103, one settled request, available 499897; unchanged by the replay and every rejection |
 | Revoked key | 10 | `unauthenticated` (HTTP 401) |
 
 The cost follows the integer rule `ceil(tokens x price per 1k / 1000)` per component with the
