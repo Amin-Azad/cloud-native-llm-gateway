@@ -103,10 +103,34 @@ processes themselves), and no volume.
 and rejects: a missing or malformed file; any layout other than `<testsuites>` holding
 `<testsuite>` elements, or a bare `<testsuite>` (the two layouts pytest writes), including nested
 suites and test cases outside a suite; a `tests` count that disagrees with the cases present; an
-empty run; and any skipped, failed or errored test (an xfail is recorded as skipped, so it is
-rejected too). Test cases count only as direct children of a suite, so a stray test case cannot
-add to or hide among the real ones. It prints aggregate counts only. It never prints test
-names, messages, tracebacks or tag names taken from the file.
+empty run; any skipped, failed or errored test (an xfail is recorded as skipped, so it is
+rejected too); and fewer passing tests than the required minimum (below). Test cases count only
+as direct children of a suite, so a stray test case cannot add to or hide among the real ones.
+It prints aggregate counts only. It never prints test names, messages, tracebacks or tag names
+taken from the file.
+
+**Minimum test count (`--min-tests`).** The gate is invoked as
+`python3 -I scripts/ci_check_junit.py --min-tests N <junit.xml>`. `N` is a positive integer
+written by hand in `.github/workflows/ci.yml` (currently **725**, the collected suite size when
+this was added). The argument is required and has no default: leaving it out, or passing a
+non-integer, zero or negative value, is a usage error (exit 2) and fails the job. A run with
+fewer than `N` passing tests is rejected with a message naming both numbers (exit 1).
+
+- *Why it exists.* pytest exits 0 when whole test files are deleted, and the other checks only
+  look at what was run. Without a floor, removing tests would pass CI unnoticed.
+- *How it is enforced.* `N` is compared with the number of passing test cases counted from the
+  elements, after every consistency check above. The `tests` attribute alone is never trusted.
+  The floor is a fixed number in the workflow. CI never computes it from the current run,
+  because that would always agree with itself.
+- *Raising it.* When tests are added, count them (`.venv/bin/pytest --collect-only -q`) and
+  raise `N` in the same change, so the new tests are protected too.
+- *Lowering it* should only happen when tests are removed on purpose. It shows up as a changed
+  number in the review of `ci.yml`, and the reason belongs in the commit message or pull
+  request.
+- *What it does not prove.* The floor does not show that every intended test ran. A deleted
+  test replaced by a trivial one, or tests added elsewhere to hide a deletion, still pass. It is
+  a tripwire against accidental loss, not a coverage measure. Since the floor is raised only by
+  hand, it can also lag behind the real suite size.
 
 **The raw JUnit file is never uploaded.** Failure tracebacks can contain sensitive text, and log
 masking does not apply to artifact contents. The aggregate counts in the job log are the
@@ -179,18 +203,25 @@ libzstd1=1.5.7+dfsg-1+deb13u1`, with `--no-install-recommends`, and deletes the 
 same layer. Nothing else is upgraded. The scan policy is unchanged and no exception exists.
 
 - **Reproducibility.** The base image stays pinned by digest, but this one step reads the live
-  Debian archive: the build needs network access to `deb.debian.org`, and it fails (loudly) if
-  that exact version is ever removed from the archive, for example after a later security
-  update. It is a pin, not a floating upgrade.
+  Debian archive: the build needs network access to `deb.debian.org` and depends on what that
+  archive offers. It is a pin to one exact version, not a floating upgrade. What apt does if
+  that exact version is later removed from the archive has not been tested here.
 - **When to remove it.** When the base-image digest ships `libzstd1` at or above the fixed
   version. Check at every base-image bump with `docker run --rm --entrypoint dpkg-query
-  <base image> -W libzstd1`. If the base ships a newer version, the build fails (apt refuses the
-  downgrade). If it ships exactly the pinned version, the step silently does nothing, so the
-  check has to be made by hand.
+  <base image> -W libzstd1`. What the step does if the base image already ships a different
+  version (the same, or a newer one) has not been tested here either, so make that check by
+  hand and do not rely on the build to flag it.
 
-Known limitation: the Dockerfile's `# syntax=docker/dockerfile:1` line makes BuildKit fetch a
-floating Dockerfile frontend image. The base image and the dependencies are pinned; the frontend
-is not.
+**Dockerfile frontend.** The Dockerfile no longer starts with a `# syntax=docker/dockerfile:1`
+line. That line made BuildKit resolve a floating external frontend image
+(`docker/dockerfile:1`) from Docker Hub, which is not pinned by digest; the first PR run's log
+shows it being resolved. Whether a fresh download happened on a given build was not checked. Without it,
+BuildKit uses the Dockerfile frontend bundled with the builder, so the frontend version now
+depends on the Docker and BuildKit version of the machine or runner image doing the build. The
+Dockerfile only uses `ARG`, `FROM`, `ENV`, `WORKDIR`, `COPY`, `RUN`, `USER`, `EXPOSE` and `CMD`,
+none of which needs a newer frontend. This removes one network fetch and one floating tag. It
+does **not** make the build reproducible: the Debian archive step above, unhashed dependency
+pins in `constraints.txt` and the builder version still vary.
 
 ## Reproduce locally
 
@@ -201,7 +232,7 @@ is not.
   tmp=$(mktemp -d)                 # private directory (mode 0700), not a shared /tmp path
   trap 'rm -rf "$tmp"' EXIT        # the raw report is removed afterwards, pass or fail
   .venv/bin/pytest -q -rs --junitxml="$tmp/junit.xml" -o junit_logging=no &&
-    python3 -I scripts/ci_check_junit.py "$tmp/junit.xml"
+    python3 -I scripts/ci_check_junit.py --min-tests 725 "$tmp/junit.xml"
 )
 ```
 
