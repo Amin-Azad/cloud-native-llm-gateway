@@ -78,6 +78,13 @@ class Settings(BaseSettings):
     db_pool_min_size: int = Field(default=1, ge=0, le=50)
     db_pool_max_size: int = Field(default=10, ge=1, le=100)
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
+    # Per-statement waits on the runtime role's connections (applied as connection startup
+    # options, see db.py). `lock_timeout` bounds ONE wait for ONE lock; `statement_timeout`
+    # bounds ONE statement (lock waits included). Neither is a request deadline: a request runs
+    # several statements, may wait for a pooled connection, and settlement retries.
+    # Positive integers only (0 would switch a timeout off in PostgreSQL).
+    db_lock_timeout_ms: int = Field(default=2000, ge=100, le=60_000)
+    db_statement_timeout_ms: int = Field(default=10_000, ge=200, le=120_000)
     # Max concurrent Argon2 verifications PER PROCESS. A fixed value on purpose: os.cpu_count()
     # ignores container CPU limits on Python 3.12.
     auth_concurrency: int = Field(default=2, ge=1, le=32)
@@ -95,6 +102,23 @@ class Settings(BaseSettings):
         if not value.get_secret_value().startswith(("postgresql://", "postgres://")):
             raise ValueError("must be a postgresql:// URL")
         return value
+
+    @field_validator("db_lock_timeout_ms", "db_statement_timeout_ms", mode="before")
+    @classmethod
+    def _whole_milliseconds(cls, value: Any) -> Any:
+        # Only an int or a string of digits: no bool, no float, no "2s", no signs or spaces.
+        # The value is never echoed (the error carries a fixed message).
+        if isinstance(value, bool) or not (
+            isinstance(value, int) or (isinstance(value, str) and value.isascii() and value.isdigit())
+        ):
+            raise ValueError("must be a whole number of milliseconds")
+        return value
+
+    @model_validator(mode="after")
+    def _statement_timeout_exceeds_lock_timeout(self) -> Settings:
+        if self.db_statement_timeout_ms <= self.db_lock_timeout_ms:
+            raise ValueError("db_statement_timeout_ms must be greater than db_lock_timeout_ms")
+        return self
 
     @model_validator(mode="after")
     def _pool_sizes(self) -> Settings:

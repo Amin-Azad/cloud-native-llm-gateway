@@ -202,3 +202,97 @@ def test_settings_errors_hide_values(monkeypatch):
     message = str(info.value)
     assert "settings: database_url" in message and "settings: port" in message
     assert MARKER not in message
+
+
+# --------------------------------------------------------------------------- DB timeouts (F2)
+
+_URL = "postgresql://u:pw@h/db"
+
+
+def _timeouts(**overrides):
+    return Settings(_env_file=None, database_url=_URL, **overrides)
+
+
+def test_db_timeout_defaults_are_the_approved_values():
+    s = _timeouts()
+    assert (s.db_lock_timeout_ms, s.db_statement_timeout_ms) == (2000, 10_000)
+
+
+@pytest.mark.parametrize(
+    ("lock", "statement"),
+    [
+        (100, 200),  # both minimums, statement just above lock
+        (100, 201),
+        (59_999, 60_000),
+        (60_000, 120_000),  # both maximums
+        (1000, 5000),  # the lock-contention test settings
+        (100, 300),  # the statement-timeout test settings
+        (15_000, 30_000),  # the stress-test overrides
+    ],
+)
+def test_db_timeout_supported_values_are_accepted(lock, statement):
+    s = _timeouts(db_lock_timeout_ms=lock, db_statement_timeout_ms=statement)
+    assert (s.db_lock_timeout_ms, s.db_statement_timeout_ms) == (lock, statement)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"db_lock_timeout_ms": 0},
+        {"db_lock_timeout_ms": 99},
+        {"db_lock_timeout_ms": -1},
+        {"db_lock_timeout_ms": 60_001, "db_statement_timeout_ms": 120_000},
+        {"db_statement_timeout_ms": 0},
+        {"db_statement_timeout_ms": 199, "db_lock_timeout_ms": 100},
+        {"db_statement_timeout_ms": 120_001},
+        {"db_statement_timeout_ms": -5},
+    ],
+)
+def test_db_timeouts_out_of_range_are_rejected(overrides):
+    with pytest.raises(ValueError):
+        _timeouts(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"db_lock_timeout_ms": 2000, "db_statement_timeout_ms": 2000},  # equal
+        {"db_lock_timeout_ms": 3000, "db_statement_timeout_ms": 2000},  # smaller
+        {"db_lock_timeout_ms": 10_000},  # raising only the lock timeout past the default statement
+        {"db_lock_timeout_ms": 11_000},
+    ],
+)
+def test_statement_timeout_must_exceed_lock_timeout(overrides):
+    with pytest.raises(ValueError, match="greater than"):
+        _timeouts(**overrides)
+
+
+@pytest.mark.parametrize("bad", ["2s", "1.5", "2000.0", " 2000", "+2000", "-2000", "1_000", "", "0x10", True, 2000.0, 1.5])
+def test_db_timeouts_must_be_whole_integers(bad):
+    with pytest.raises(ValueError):
+        _timeouts(db_lock_timeout_ms=bad)
+
+
+def test_db_timeouts_are_read_from_the_environment_as_digit_strings(monkeypatch):
+    monkeypatch.setenv("LLMGW_DATABASE_URL", _URL)
+    monkeypatch.setenv("LLMGW_DB_LOCK_TIMEOUT_MS", "1500")
+    monkeypatch.setenv("LLMGW_DB_STATEMENT_TIMEOUT_MS", "7000")
+    s = load_settings(_env_file=None)
+    assert (s.db_lock_timeout_ms, s.db_statement_timeout_ms) == (1500, 7000)
+
+
+def test_db_timeout_errors_do_not_expose_values_or_credentials(monkeypatch):
+    monkeypatch.setenv("LLMGW_DATABASE_URL", f"postgresql://u:{MARKER}@h/db")
+    monkeypatch.setenv("LLMGW_DB_LOCK_TIMEOUT_MS", f"{MARKER}")
+    monkeypatch.setenv("LLMGW_DB_STATEMENT_TIMEOUT_MS", "100")
+    with pytest.raises(ConfigError) as info:
+        load_settings(_env_file=None)
+    message = str(info.value)
+    assert "settings: db_lock_timeout_ms" in message
+    assert MARKER not in message
+    monkeypatch.setenv("LLMGW_DB_LOCK_TIMEOUT_MS", "5000")  # now only the relation fails
+    monkeypatch.setenv("LLMGW_DB_STATEMENT_TIMEOUT_MS", "4000")
+    with pytest.raises(ConfigError) as info:
+        load_settings(_env_file=None)
+    assert "greater than" in str(info.value)
+    assert MARKER not in str(info.value)

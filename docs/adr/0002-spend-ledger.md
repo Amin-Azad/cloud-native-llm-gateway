@@ -326,6 +326,61 @@ from one snapshot.
   commit was ambiguous answers 409 `request_in_progress` until an operator resolves it
   (crash recovery, not built yet). An unkeyed request has no protection.
 
+## Implementation notes (R1, F2: bounded database waits)
+
+- **Why.** Until this change nothing bounded a lock or statement wait on the runtime role: the
+  pool timeout covers only the wait for a free connection. With a tenant's period row held by
+  another session, `reserve` had no configured bound (before the change `lock_timeout` and
+  `statement_timeout` were both 0 on the runtime connections). In the pre-fix reproduction one
+  blocked statement was observed for approximately 6.36 s with no provider call, and the request
+  completed 29 ms after the holder rolled back. That is a finite observation: it shows no bound
+  within that window, not an infinite wait. "Fail closed" was demonstrated for a database that
+  is down, not one that hangs.
+- **Mechanism.** The runtime pool's connection startup options carry
+  `-c lock_timeout=<ms> -c statement_timeout=<ms>`, so they apply to every connection the pool
+  creates, including replacements, and to every statement (auth, reserve, settle, read-back,
+  usage). No ledger SQL, transaction boundary, retry count or exception mapping changed. Defaults
+  2000 ms and 10000 ms (`LLMGW_DB_LOCK_TIMEOUT_MS`, `LLMGW_DB_STATEMENT_TIMEOUT_MS`); the second
+  must exceed the first. No database role setting or migration was used: a role-level setting
+  would also apply to every other session of that role (operator sessions included) and would
+  have to be repeated wherever the database is provisioned, whereas startup options travel with
+  the pool. Migrations keep their own 5 s lock timeout.
+- **Why the existing error handling is enough.** A timeout is an error on one statement, and the
+  two cases stay distinct:
+  - *Before `COMMIT` is sent* (any of the reserve's earlier statements): the transaction cannot
+    have committed. It is rolled back and surfaces as `LedgerUnavailable(commit_ambiguous=False)`:
+    503, no provider call, nothing written.
+  - *While `COMMIT` is being processed*: the outcome is not assumed. The flag is set immediately
+    before `commit()`, so any error there is `commit_ambiguous=True`: 503, no provider call, and a
+    `reserved` row may exist. Whether a timeout can actually fire during `COMMIT` was not tested;
+    the handling is the existing conservative one and is untouched.
+  Settle already treats every database error the same way: read the row back before the next
+  attempt, report `unconfirmed` after the third. `unconfirmed` is the API's answer; the durable
+  row may be `reserved` or already settled, and only the database says which.
+- **What is bounded and what is not.** Each lock wait and each statement is bounded; the request
+  is not. Sequential statements (reserve about six, settle five plus `COMMIT`), pool acquisition
+  (up to `LLMGW_DB_POOL_TIMEOUT_SECONDS` each), up to three settle attempts with read-backs and
+  backoff, connection rollback on return, and a network stall (not covered by either setting)
+  all add to the total. Plain reads such as the auth lookup, read-back and usage do not wait on
+  row locks but can wait on a conflicting table-level lock (DDL); that case was reasoned about
+  and not tested.
+- **Accepted trade-off (settlement).** Settle uses the same two bounds as everything else, by
+  decision: a separate, longer settlement policy would add configuration inside the financial
+  path without evidence that the common defaults are insufficient. Consequence: if the period
+  row stays locked through all three attempts (about 3 x the lock timeout plus pool waits and
+  backoff), a call that succeeded at the provider is reported `unconfirmed`; the row stays
+  `reserved` and counted, and a same-key retry answers 409 `request_in_progress`. R1 has no
+  recovery tool for this. Longer timeouts shrink the window and cannot remove it. If shutdown
+  interrupts a settlement, the row stays as the database holds it: that is not evidence that the
+  settlement did not commit.
+- **Cross-tenant effect.** Unchanged in kind. Each individual lock wait is now bounded: when the
+  lock timeout fires, the statement fails, error handling runs and the transaction is rolled
+  back, after which the connection can return to the pool (that cleanup is itself not bounded
+  by these settings). That does not make the pool safe under sustained contention: while a
+  tenant keeps sending requests that block, connections can stay occupied and other tenants'
+  authentication can wait or fail. Nothing here is a per-tenant limit.
+- **Unverified.** Whether an external connection pooler accepts startup options.
+
 ## Alternatives considered
 | Option | Why not |
 | --- | --- |
@@ -398,6 +453,20 @@ counter invariant (each counter = sum of its rows) is checked after every test.
   succeeds.
 - **Roles:** the runtime role cannot `DELETE`, `TRUNCATE` or alter tables, and can `UPDATE`
   only the listed columns (checked with `has_column_privilege`, plus real refused statements).
+- **Database timeouts (F2):** the settings are present on first, additional and replacement
+  pool connections and survive a timeout; a held period lock gives SQLSTATE 55P03 (and a
+  `pg_sleep` gives 57014, independently) followed by a clean, reusable connection; through a
+  real gateway process a blocked reserve is 503 `ledger_unavailable` with zero provider calls, no
+  row and unchanged counters, and recovers (with an idempotent replay and still one provider
+  call) after the blocker is rolled back; a settle blocked through all three attempts (PostgreSQL
+  shows three blocked transactions) is `unconfirmed` with the row `reserved`, the counters
+  holding the estimate, one provider call, and a 409 `request_in_progress` replay; and, against
+  a live server, a database URL asking for `lock_timeout=0`, `statement_timeout=0` and
+  `work_mem=8MB` ends with the gateway's 1000 / 5000 ms in force and `work_mem` still 8MB.
+  *One-time manual check during implementation, not part of the suite:* with the pool options
+  removed, five of the six integration tests that existed then failed; with the gateway's
+  options placed before the URL's instead of after, the precedence test failed (the server
+  reported 0 / 0).
 - **Prompt 1.5 additions:** over-bound counts stored on the row and booked as
   `max(estimate, reported)`; bigint overflow of counts, costs and counters; cancellation during
   the call, during settle and during reserve, including a second cancel and a failed write;

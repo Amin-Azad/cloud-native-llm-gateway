@@ -111,8 +111,8 @@ taken from the file.
 
 **Minimum test count (`--min-tests`).** The gate is invoked as
 `python3 -I scripts/ci_check_junit.py --min-tests N <junit.xml>`. `N` is a positive integer
-written by hand in `.github/workflows/ci.yml` (currently **725**, the collected suite size when
-this was added). The argument is required and has no default: leaving it out, or passing a
+written by hand in `.github/workflows/ci.yml` (currently **776**, the collected suite size after
+the database-timeout tests; it was 725 when the argument was added). The argument is required and has no default: leaving it out, or passing a
 non-integer, zero or negative value, is a usage error (exit 2) and fails the job. A run with
 fewer than `N` passing tests is rejected with a message naming both numbers (exit 1).
 
@@ -232,7 +232,7 @@ pins in `constraints.txt` and the builder version still vary.
   tmp=$(mktemp -d)                 # private directory (mode 0700), not a shared /tmp path
   trap 'rm -rf "$tmp"' EXIT        # the raw report is removed afterwards, pass or fail
   .venv/bin/pytest -q -rs --junitxml="$tmp/junit.xml" -o junit_logging=no &&
-    python3 -I scripts/ci_check_junit.py --min-tests 725 "$tmp/junit.xml"
+    python3 -I scripts/ci_check_junit.py --min-tests 776 "$tmp/junit.xml"
 )
 ```
 

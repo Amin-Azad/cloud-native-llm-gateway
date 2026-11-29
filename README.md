@@ -285,11 +285,12 @@ For writing your own client, see [`docs/integration.md`](docs/integration.md).
 
 ## Testing and verification
 
-**Test collection** at the current baseline: **725 tests**, of which **440 are unit tests**
-and **285 are integration tests** (`pytest --collect-only`). The concurrency tests are a subset
-of the integration tests. The previous baseline was 717 tests (432 unit); the 8 added tests
-cover the CI gate's minimum-count check. The results table below was recorded at that earlier
-717-test baseline and is kept as it was.
+**Test collection** at the current baseline: **776 tests**, of which **484 are unit tests**
+and **292 are integration tests** (`pytest --collect-only`). The concurrency tests are a subset
+of the integration tests. The previous baselines were 725 tests (440 unit + 285 integration)
+and, before the CI gate's minimum-count check, 717 tests (432 unit); the 51 tests added since 725
+cover the database timeouts (44 unit, 7 integration). The results table below was recorded at the
+earlier 717-test baseline and is kept as it was.
 
 **What the tests run against**
 - The integration tests use a real PostgreSQL 17. They **fail, they do not skip**, when the
@@ -358,7 +359,7 @@ cannot delay other tenants (see the limitations), and it does not cover a real p
 - **JUnit gate.** It fails on a missing or unparseable result file, an empty run, any skipped
   (including xfail), failed or errored test, or a test count that disagrees with the cases in
   the file. It also requires a minimum number of passing tests (`--min-tests`, a required
-  argument set by hand in the workflow, currently 725). Deleting tests fails CI when the
+  argument set by hand in the workflow, currently 776). Deleting tests fails CI when the
   passing count falls below that configured minimum. The floor is a tripwire, not proof that every intended test ran: replacing a test
   with a trivial one still passes, and the number has to be raised by hand when tests are added.
   The runs in the table below were made before this check existed.
@@ -419,6 +420,39 @@ a dedicated test.
   not written to logs, and tests check log output for them. Redaction works by exact field
   name, so new code that logs sensitive text under a new field name would not be redacted by
   the mechanism; that is a convention, not enforced.
+- **Bounded database waits.** Every connection of the gateway's runtime pool (first, additional
+  and replacement ones) starts with two PostgreSQL settings, set as connection startup options:
+
+  | Environment variable | Default | Allowed |
+  | --- | --- | --- |
+  | `LLMGW_DB_LOCK_TIMEOUT_MS` | 2000 | whole milliseconds, 100 to 60000 |
+  | `LLMGW_DB_STATEMENT_TIMEOUT_MS` | 10000 | whole milliseconds, 200 to 120000 |
+
+  The statement timeout must be greater than the lock timeout; zero, signs, decimals, units and
+  anything out of range stop the gateway at start-up with a message that does not echo the
+  value. `lock_timeout` limits **one wait for one lock**; `statement_timeout` limits **one
+  statement**, lock waits included. A timeout aborts only that statement and its transaction,
+  which the pool rolls back before reusing the connection. In the ledger this means, with no
+  change to the existing handling:
+  - a timeout on a reserve statement **before `COMMIT` is sent** is a controlled error: the
+    transaction is rolled back, nothing is written, no provider is called, and the API answers
+    503 `ledger_unavailable`;
+  - an error **while `COMMIT` is being processed** is not assumed to have failed: the existing
+    conservative ambiguous-commit handling applies (503 `ledger_unavailable`, no provider call,
+    but a `reserved` row may exist in the database, see `docs/api/v1.md`);
+  - a settle that times out is retried and read back exactly as before. What the API reports
+    (`unconfirmed`) is not the same thing as what the database holds: the row may still be
+    `reserved` or may already have been settled by an attempt whose confirmation was lost.
+
+  Any other `options` already in the database URL are kept, and these two are appended after
+  them. PostgreSQL applies repeated `-c` settings in order, so the later one wins: a test
+  against a real PostgreSQL connection uses a URL asking for `lock_timeout=0`,
+  `statement_timeout=0` and `work_mem=8MB`, and the server reports the gateway's values with
+  `work_mem` still 8MB. Option construction is also unit-tested. Migrations
+  are a separate connection with their own 5 s lock timeout, and no database role was changed.
+  Tests that need longer waits (the budget stress test holds a lock on purpose) set larger
+  values explicitly; the timeouts themselves are tested with short values against real
+  PostgreSQL.
 - **Container (configuration).** The image runs as a non-root user (uid 10001). In Compose, the gateway and
   migration services drop all Linux capabilities, set `no-new-privileges` and use a read-only
   root file system. The gateway and PostgreSQL ports are published on `127.0.0.1` only.
@@ -433,12 +467,25 @@ a dedicated test.
 These are known and not yet fixed, unless stated otherwise.
 
 **Availability and resource use**
-- **Database waits are not bounded.** No `lock_timeout` or `statement_timeout` is set on the
-  gateway's runtime database connections; only the migration environment sets a lock timeout,
-  and the connection pool bounds only the wait for a free connection. A held tenant budget lock
-  or a stalled database can make requests wait with no upper bound, each holding a pooled
-  connection. Authentication uses the same pool, so other tenants can then get 503. "Fail
-  closed" is demonstrated for a database that is down, not one that hangs. A fix is planned before the R1 release; it is not done yet.
+- **Database waits are bounded per wait, not per request.** Every runtime connection has a
+  lock and a statement timeout (see [Bounded database waits](#security-and-financial-correctness)),
+  so a reservation blocked behind a held tenant budget lock ends as 503 `ledger_unavailable`
+  after the lock timeout, with no provider call, instead of having no configured bound. (A
+  blocked settlement is a different case: it is retried and may end `unconfirmed`, below.)
+  What this does **not** give you:
+  - *No request deadline.* A request runs several statements, may wait up to
+    `LLMGW_DB_POOL_TIMEOUT_SECONDS` for a pooled connection (more than once when it settles),
+    and settlement makes up to three attempts plus read-backs. The timeouts do not cover a
+    network stall between the gateway and PostgreSQL.
+  - *Settlement can stay unconfirmed.* The provider has already been called when settlement
+    starts. If the lock is held through all three settle attempts, the API reports
+    `cost.state = "unconfirmed"` and the row stays `reserved` (counted, never refunded). Same-key
+    retries then answer 409 `request_in_progress`. There is no automated recovery tool in R1.
+    Longer timeouts would make this rarer but cannot rule it out. A settlement interrupted by
+    shutdown is not evidence that it did not commit.
+  - *No tenant isolation of availability.* See the next entry.
+  - *Pooler compatibility is unverified.* The timeouts are sent as connection startup options;
+    whether a given external connection pooler accepts them has not been tested.
 - **One tenant can delay others.** Requests waiting on one tenant's budget lock each hold a
   pooled connection, so a tenant with many concurrent requests can use up the pool. Found by
   analysis; not measured.
