@@ -34,7 +34,7 @@ API keys from an admin CLI. A key has the form `lgw_<key_id>_<secret>`. The secr
 random bytes, shown once and stored only as an Argon2id hash. The `api_keys` row stores
 `key_id`, `app_id`, `tenant_id`, the hash, and created/revoked timestamps. On each request the
 gateway looks up the row by `key_id` and verifies the hash. Argon2 is CPU-bound, so verification
-runs in worker threads behind a semaphore (bounded concurrency, default = CPU count) and never
+runs in worker threads behind a semaphore (bounded concurrency, per process, default 2, setting `LLMGW_AUTH_CONCURRENCY`; see ADR 0003) and never
 blocks the event loop; a burst of requests queues instead of saturating the CPU. The gateway then checks that the
 config still places `app_id` under the same `tenant_id`. Config validation rejects an
 `app_id` that appears in two tenants, so a key resolves to exactly one tenant. If an
@@ -68,8 +68,13 @@ establish, for each specific error, that the provider does not bill it before ad
 reason to the list; a reason existing in the closed set is not enough. The mock adapter is
 deterministic: output and token counts are derived from the input, and success / failed /
 timeout / unknown are selected by a gateway setting or by a test fixture. The mock adapter
-never reads the prompt to choose a behaviour. Adding a provider means adding one adapter and a
-`provider:` value in `models.yaml`. The API and ledger do not change.
+never reads the prompt to choose a behaviour. Adding a provider means adding one adapter, one
+entry in the provider registry (`main.py`), an allowed `provider:` value in `config.py` (today
+only `mock`) and that value in `models.yaml`. The intent is that the HTTP API and the ledger
+interface stay stable when a provider is added. That is a design goal, not a tested property:
+only the mock adapter exists in R1, so provider portability has not been tested, and a real
+provider may still need ledger changes (for example to its estimate and its billing rules, see
+ADR 0002).
 
 **Implementation notes (R1).** `ProviderResult` also carries an optional `reason`: a fixed
 short code (`timeout`, `mock_unknown`, ...) used only in logs, never provider text. The
