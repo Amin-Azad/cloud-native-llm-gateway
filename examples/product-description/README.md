@@ -17,7 +17,7 @@ gateway, and needs no dependencies: Python 3 standard library only.
 
 ## Setup
 
-1. Start the local stack (see the repository's local-run notes): the gateway answers on
+1. Start the local stack (see [Run locally](../../README.md#run-locally)): the gateway answers on
    `http://127.0.0.1:18080` in the default local setup. If yours differs, set `LLMGW_BASE_URL`.
 2. Create an API key **in your own terminal**. It is printed once and the gateway stores only a
    hash:

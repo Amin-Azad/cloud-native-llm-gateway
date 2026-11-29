@@ -165,14 +165,22 @@ still agree.
 | Over budget | Nothing written, no provider call | 402 `budget_exceeded` |
 | Configured limit ≠ stored limit | Nothing written, no provider call | 503 `budget_config_mismatch` |
 
-### Crash recovery (manual in R1)
+### Crash recovery (designed, not built in R1)
 A `reserved` row whose worker died stays `reserved`. It still counts against the budget, so
-it is safe but inaccurate. An admin command moves such rows `reserved → unknown`, which
-keeps the amount counted. It does this only for rows older than the provider timeout plus a
-margin, and only for `worker_id`s the operator has confirmed are no longer running. The
-command uses the same lock order and guarded transition as settle. If a worker were in fact
-still alive, its later settle finds `state ≠ 'reserved'`, changes nothing, and reports
-`unconfirmed`. Nothing releases `reserved` or `unknown` amounts automatically.
+it is safe but inaccurate. **R1 has no recovery command and no code that moves a stale row.**
+The design is an admin command that moves such rows `reserved → unknown`, which keeps the
+amount counted. It would act only on rows older than the provider timeout plus a margin, and
+only for `worker_id`s the operator has confirmed are no longer running, and it would use the
+same lock order and guarded transition as settle. Stale reservations remain counted against
+the tenant's budget. R1 does not provide a supported administrative recovery mechanism. Any
+manual intervention requires a separately reviewed procedure that preserves ledger
+invariants. Nothing releases `reserved` or `unknown` amounts automatically.
+
+What R1 does implement is the guard that makes such a command safe: every transition is a
+guarded update on `state = 'reserved'` under the period and request locks. If a worker that
+was thought dead settles after the row has already left `reserved`, its settle changes no
+counter, reads the row back and reports the state the database shows (the same mechanism as a
+retried settle). The tests for this are listed under "How this is tested".
 
 ### Idempotency
 - The `Idempotency-Key` header is optional, ≤ 128 characters, and unique per **tenant**. All
@@ -372,8 +380,14 @@ counter invariant (each counter = sum of its rows) is checked after every test.
     impossible.
 - **Budget config:** two gateway processes with different limits for the same tenant → the
   second gets 503 `budget_config_mismatch`; the stored limit is unchanged.
-- **Crash recovery:** stale `reserved` rows → `unknown`, amounts stay counted, nothing
-  released. A late settle after that changes nothing.
+- **Late and repeated settlement (the guard recovery would rely on):** the same settle run in
+  two processes moves the counters once; a settle racing an `unknown` transition on the same
+  `reserved` row ends in exactly one final state, both processes report the state the
+  database holds, and the counters stay consistent (three rounds); a settle whose commit was
+  lost is read back and counted once.
+- **Not tested:** crash recovery itself. There is no recovery command, so no test moves a stale
+  `reserved` row to `unknown` and then lets the original worker settle late. Only the guard
+  above is tested.
 - **Idempotency:**
   - replay returns the original id, state and cost, with no provider call;
   - a different payload → 409;

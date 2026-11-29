@@ -93,7 +93,9 @@ with `include_in_schema=False` is therefore not covered by the sweep. Do not use
 connects as the migration role, the only role that can INSERT into `api_keys`. It stores the
 hash, prints the key once to stdout, and prints only an exception type on failure. The runtime
 role has SELECT only, so a compromised gateway process cannot create or alter keys.
-Revocation is an operator UPDATE as the migration role; there is no revoke command yet.
+Authentication rejects a key whose `revoked_at` is set (tested), but R1 has no revocation tool
+or workflow and no key expiry. Setting `revoked_at` is a manual database step with the
+migration role, not a supported or reviewed procedure.
 
 ## Alternatives considered
 | Option | Why not |
@@ -112,7 +114,7 @@ Revocation is an operator UPDATE as the migration role; there is no revoke comma
 - Bad / trade-off: key-existence timing is reduced, not removed. Argon2 verification time per
   request is not measured yet (ADR 0001).
 - Bad / trade-off: the semaphore is per process and can be exceeded briefly by cancellations.
-- Bad / trade-off: no revoke command; the route sweep misses routes hidden from OpenAPI; no
+- Bad / trade-off: no revocation tool or workflow (the revoked state itself is enforced); the route sweep misses routes hidden from OpenAPI; no
   slow-body protection in the app.
 - Follow-up work: a revoke command; measuring Argon2 latency and, only if needed, a
   verified-key cache (backlog).

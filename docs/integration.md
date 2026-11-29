@@ -55,8 +55,9 @@ prompt or the answer. Your application owns any retry decisions (section 7).
 - Every credential problem (missing, malformed, unknown, wrong secret, revoked, or an
   application that was moved to another tenant) gives the same 401 with no detail. A key whose
   application moved tenants stops working instead of silently changing tenant.
-- There is **no revocation command yet**. Revoking a key is a manual database update by an
-  operator, and keys have no expiry.
+- Authentication rejects a key whose `revoked_at` is set (tested). R1 has **no revocation tool
+  or workflow and no key expiry**: setting `revoked_at` is a manual database step with the
+  migration role, not a supported or reviewed procedure.
 - Clients: never follow redirects with the credential attached, use `https://` for anything
   that is not on loopback, and keep certificate verification on. The local stack serves plain
   HTTP on `127.0.0.1` only; TLS termination is the deployment's job and has not been tested here.
@@ -306,7 +307,9 @@ Only what the existing tests cover is claimed here.
 - **Same-key retries after config changes:** if the tenant's allowlist or input limit changed
   after a request ran and was billed, a retry with the same key can get 403 or 413.
 - **Applications of one tenant share one key namespace.** Use unique keys.
-- **No revocation tool** (an operator updates the database) and no key expiry.
+- **No revocation tool or workflow, and no key expiry.** A key with `revoked_at` set is
+  rejected, but setting it is a manual database step with the migration role, not a supported
+  or reviewed procedure.
 - **Over-bound provider usage:** if a provider ever reports more usage than the reservation
   allows, the result is not trusted: the call is recorded `unknown` (504, no output), the larger
   of the estimate and the reported cost is held as uncertain, and a tenant's total can exceed its

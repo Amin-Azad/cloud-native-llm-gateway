@@ -5,8 +5,10 @@ stored repository secrets**: nothing is configured in GitHub. The `test` job doe
 **ephemeral database credentials** in every run (random, masked in logs, discarded when the job
 ends). It pushes nothing and calls no model provider. Mock mode is all it needs.
 
-> **Required status checks: PENDING.** No branch protection or ruleset is configured, and
-> nothing here has been verified on GitHub yet. The repository is private on GitHub Free, where
+> **Required status checks: PENDING.** No branch protection or ruleset is configured, so no
+> check is required to merge yet. The workflow itself has run on GitHub, on a pull request (run
+> 46255341518) and on a push to `main` (run 46256063398); what has not been done or verified is
+> the required-check configuration. The repository is private on GitHub Free, where
 > branch protection and rulesets are not available. They are set up after the release wrap-up
 > and the full-history security audit, before tagging v0.1.0. This page is updated to
 > "configured and verified" only after the verification steps at the end have been done.
@@ -208,11 +210,16 @@ contain failure tracebacks, so it is not left behind.
 
 ## Cost and time
 
-Estimates, not measurements on GitHub's runners (private-repository runners have 2 vCPUs):
-`static` about 1 minute; `test` about 7-9 minutes (the suite took 120-165 s on the
-development machine); `image-scan` about 3-5 minutes (image build and
-database download measured at roughly 90 s and 65 s locally). About 12-16 billed minutes per run,
-about 8-9 minutes wall clock. Check the real numbers on the first runs.
+Measured job durations on GitHub-hosted runners (the three jobs run in parallel):
+
+| Run | `static` | `test` | `image-scan` |
+|---|---|---|---|
+| Pull request, 46255341518 | 18 s | 1 m 37 s | 1 m 05 s |
+| Push to `main`, 46256063398 | about 7 s | about 1 m 45 s (pytest itself 68.83 s) | about 57 s |
+
+Durations change with runner load and registry speed. These are two runs, not a benchmark, and
+billed minutes were not measured. The same suite takes roughly 2 to 4.5 minutes on the
+development machine, depending on the machine and its load.
 
 ## Branch protection (PENDING)
 
