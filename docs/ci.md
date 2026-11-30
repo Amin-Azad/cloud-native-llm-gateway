@@ -5,10 +5,7 @@ stored repository secrets**: nothing is configured in GitHub. The `test` job doe
 **ephemeral database credentials** in every run (random, masked in logs, discarded when the job
 ends). It pushes nothing and calls no model provider. Mock mode is all it needs.
 
-> **Required status checks: not configured.** No branch protection or ruleset is set up, so no
-> check is required to merge yet. The workflow runs on every pull request and on pushes to
-> `main`; only the required-check configuration is missing. See
-> [Branch protection](#branch-protection-not-configured) for the intended settings.
+> **Required status checks: configured.** Classic branch protection on `main` was verified on 2026-11-30. All three CI jobs are required; see [Branch protection](#branch-protection).
 
 ## Jobs
 
@@ -249,35 +246,13 @@ Durations change with runner load and registry speed. These are two runs, not a 
 billed minutes were not measured. The same suite takes roughly 2 to 4.5 minutes on the
 development machine, depending on the machine and its load.
 
-## Branch protection (not configured)
+## Branch protection
 
-Status: **not configured.** Branch protection and rulesets are not available for a private
-repository on GitHub Free; they are intended for when the repository is public.
+Classic branch protection was configured and verified on 2026-11-30 after the repository became public.
 
-When the ruleset is active, **every change to `main` must go through a pull request, including
-the repository owner's own changes.** There is no direct push, no force push and no bypass.
+- Pull requests required, with zero required approving reviews for sole-maintainer operation.
+- Required checks: `static`, `test` and `image-scan`, from GitHub Actions.
+- Branches must be up to date before merging (strict status checks).
+- Administrator enforcement enabled; force pushes and branch deletion disabled.
 
-Steps, for a public repository on GitHub Free or a private one on GitHub Pro:
-
-1. Run the workflow once on a pull request so the check names exist.
-2. Settings → Rules → Rulesets → New ruleset → New branch ruleset.
-3. Enforcement status **Active**. Leave the **bypass list empty** (this is what "include
-   administrators" means for rulesets).
-4. Target: include the default branch.
-5. Enable: restrict deletions; block force pushes; require a pull request before merging
-   (0 required approvals, since a sole owner cannot approve their own pull request); require
-   status checks to pass, with "Require branches to be up to date before merging".
-6. Add the required checks **`static`**, **`test`** and **`image-scan`**, each with the source
-   set to GitHub Actions.
-
-With classic branch protection instead: Settings → Branches → Add rule for `main`, the same
-three checks, "Require branches to be up to date", and **"Do not allow bypassing the above
-settings"** (older UIs call it "Include administrators").
-
-Verify before treating the checks as required:
-
-- `gh api repos/<owner>/<repo>/rulesets` shows the ruleset with enforcement `active`.
-- A direct push to `main` is rejected.
-- A pull request with a failing check cannot be merged.
-- `gh api repos/<owner>/<repo>/commits/<sha>/check-runs --jq '.check_runs[].name'` lists exactly
-  `static`, `test` and `image-scan`.
+The settings were verified through `gh api repos/Amin-Azad/cloud-native-llm-gateway/branches/main/protection`. Rejection of a direct push or a deliberately failing pull request was not separately exercised.
