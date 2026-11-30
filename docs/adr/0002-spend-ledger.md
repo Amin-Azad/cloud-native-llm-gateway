@@ -36,7 +36,7 @@ Config strings are parsed as `Decimal` and converted exactly; floats are never u
     (`output_cap` | `input_bound` | `both` | `estimate_exceeded`) and `cost_anomaly` (bool).
   - `FK (tenant_id, budget_period) → budget_periods`.
   - `idempotency_key` / `payload_hash` and `UNIQUE (tenant_id, idempotency_key)` are added by
-    the idempotency migration (Prompt 1.6), not by the ledger migration. NULL keys won't
+    the idempotency migration (`0004`), not by the ledger migration. NULL keys won't
     conflict; key length ≤ 128; `payload_hash` is 64 hex characters and required when a key
     is set.
   - `CHECK state IN ('reserved','settled','released','unknown')`.
@@ -234,7 +234,7 @@ retried settle). The tests for this are listed under "How this is tested".
   crash-recovery command is not built yet, so it has no role assigned; deciding which role it
   uses is part of building it.
 
-## Implementation notes (R1, Prompt 1.5)
+## Implementation notes (R1): ledger and over-bound usage
 
 **Over-bound usage.** A provider `success` whose usage exceeds a bound is `unknown` (ADR
 0001): no output, never `failed`, no retry, 504, `error_code = adapter_invalid_result`. The
@@ -299,7 +299,7 @@ configuration and the in-memory reservation.
 **`/v1/usage`** reads one tenant (taken from the key) in one statement, so its numbers come
 from one snapshot.
 
-## Implementation notes (R1, Prompt 1.6)
+## Implementation notes (R1): idempotency
 
 - **Migration `0004_idempotency`:** nullable `idempotency_key` and `payload_hash`;
   `CHECK` key ~ `^[!-~]{1,128}$` (printable ASCII, no spaces), hash ~ `^[0-9a-f]{64}$`, and
@@ -326,7 +326,7 @@ from one snapshot.
   commit was ambiguous answers 409 `request_in_progress` until an operator resolves it
   (crash recovery, not built yet). An unkeyed request has no protection.
 
-## Implementation notes (R1, F2: bounded database waits)
+## Implementation notes (R1): bounded database waits
 
 - **Why.** Until this change nothing bounded a lock or statement wait on the runtime role: the
   pool timeout covers only the wait for a free connection. With a tenant's period row held by
@@ -453,7 +453,7 @@ counter invariant (each counter = sum of its rows) is checked after every test.
   succeeds.
 - **Roles:** the runtime role cannot `DELETE`, `TRUNCATE` or alter tables, and can `UPDATE`
   only the listed columns (checked with `has_column_privilege`, plus real refused statements).
-- **Database timeouts (F2):** the settings are present on first, additional and replacement
+- **Database timeouts:** the settings are present on first, additional and replacement
   pool connections and survive a timeout; a held period lock gives SQLSTATE 55P03 (and a
   `pg_sleep` gives 57014, independently) followed by a clean, reusable connection; through a
   real gateway process a blocked reserve is 503 `ledger_unavailable` with zero provider calls, no
@@ -467,7 +467,7 @@ counter invariant (each counter = sum of its rows) is checked after every test.
   removed, five of the six integration tests that existed then failed; with the gateway's
   options placed before the URL's instead of after, the precedence test failed (the server
   reported 0 / 0).
-- **Prompt 1.5 additions:** over-bound counts stored on the row and booked as
+- **Ledger and over-bound usage:** over-bound counts stored on the row and booked as
   `max(estimate, reported)`; bigint overflow of counts, costs and counters; cancellation during
   the call, during settle and during reserve, including a second cancel and a failed write;
   lock order proven with a held period lock; concurrent settle and a settle/unknown race from

@@ -2,7 +2,7 @@
 
 - providers/ imports no other gateway layer (api, generate, ledger, auth, db, config, main).
 - api/ never imports providers: it reaches them only through generate.py.
-- ledger (package or module, once it exists in 1.5) never imports providers.
+- ledger (package or module) never imports providers.
 
 Covered import forms: `import x`, `from x import y` and relative imports (`from . import y`,
 `from ..x import y`). NOT covered: dynamic imports (`importlib.import_module`, `__import__`).

@@ -72,8 +72,7 @@ no such initdb step, so the role's `search_path` is not guaranteed. No query, mi
 command or test relies on it. A test runs the real auth query with `search_path` forced to
 `public`, and the admin tool's tests run it the same way.
 
-**The raw body is read after authentication, in chunks, with a cap (Prompt 1.5).** This
-replaces the earlier "no size cap yet" limitation. The order is now: authenticate, content
+**The raw body is read after authentication, in chunks, with a cap.** The order is: authenticate, content
 type, capped body read (413 `input_too_large`), parse and validate (422), model allowlist
 (403), the input's UTF-8 byte limit (413). The cap is derived from the authenticated tenant's
 `max_input_bytes` (6 × that plus 16 KiB, because JSON escaping can turn one input byte into six

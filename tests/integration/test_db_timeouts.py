@@ -1,26 +1,26 @@
-"""F2: lock and statement waits on the runtime role's connections are bounded. Real PostgreSQL.
+"""Lock and statement waits on the runtime role's connections are bounded. Real PostgreSQL.
 
-What is and is not shown here
-- The configured `lock_timeout` / `statement_timeout` are applied to every runtime pool
-  connection (first, additional, replacement) and survive a timed-out transaction.
+What is shown
+- The configured `lock_timeout` / `statement_timeout` apply to every runtime pool connection
+  (first, additional, replacement) and survive a timed-out transaction.
 - A reserve blocked behind a held budget-period row lock ends as 503 `ledger_unavailable` with
   no provider call and nothing written; the gateway recovers when the blocker releases.
 - A settle blocked for all of its attempts ends as `cost.state="unconfirmed"` with the row still
   `reserved` and the reservation still counted (nothing refunded, no second provider call).
-- These are per-lock and per-statement bounds. They are NOT a request deadline, and they do not
-  make tenants independent: see `test_an_unrelated_tenant_...` for the one thing it shows.
+- These are per-lock and per-statement bounds, not a request deadline, and they do not make
+  tenants independent (see `test_an_unrelated_tenant_...`).
 
-Mechanics (everything is bounded and cleaned up even when an assertion fails)
+Mechanics
 - The blocker is an independent migration-role connection holding `SELECT ... FOR UPDATE` on the
   period row. Blocking is confirmed from PostgreSQL (`pg_blocking_pids`, `pg_locks`), never by
-  sleeping, and backends are matched by database + role + "blocked by this exact holder pid",
-  never by application_name (the development stack uses the same name).
-- Gateways are real processes (`Gateways`); the provider is the deterministic test provider whose
-  call log counts executions and whose release file gates completion.
-- Timing assertions use a lower bound taken from the configured timeout (slightly relaxed) and
-  a generous upper bound, never an exact time.
-- Each rig has a watchdog timer that kills its gateway and closes the blocker, and every HTTP
-  call has its own client timeout, so no worker thread or process can outlive the test.
+  sleeping. Backends are matched by database, role and "blocked by this exact holder pid", never
+  by application_name (the development stack uses the same name).
+- Gateways are real processes (`Gateways`); the deterministic test provider counts executions in
+  a call log and is gated by a release file.
+- Timing assertions use a lower bound from the configured timeout (slightly relaxed) and a
+  generous upper bound, never an exact time.
+- Each rig has a watchdog that kills its gateway and closes the blocker, and every HTTP call has
+  its own client timeout, so nothing outlives the test even when an assertion fails.
 """
 
 from __future__ import annotations

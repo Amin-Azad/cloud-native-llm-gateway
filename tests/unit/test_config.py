@@ -204,7 +204,7 @@ def test_settings_errors_hide_values(monkeypatch):
     assert MARKER not in message
 
 
-# --------------------------------------------------------------------------- DB timeouts (F2)
+# --------------------------------------------------------------------------- DB timeouts
 
 _URL = "postgresql://u:pw@h/db"
 

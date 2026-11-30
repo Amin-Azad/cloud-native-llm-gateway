@@ -1,12 +1,12 @@
 """Concurrent duplicates across independent OS processes, on real PostgreSQL (independent
 database connections, at least two gateway processes).
 
-1. Two worker processes (GenerateService + Ledger, the 1.5 harness) race on the same keys.
+1. Two worker processes (GenerateService + Ledger, the shared worker harness) race on the same keys.
 2. Two real gateway processes (uvicorn, real HTTP) get the same request. A test provider blocks
    on a release file, so "request A is inside the provider call" is observed, not assumed.
 
 Every wait is bounded and fails with a message. Processes are killed and reaped in `finally`.
-This is NOT Prompt 1.7's budget stress test.
+The 50-request budget race is a separate test (`test_budget_stress.py`).
 """
 
 from __future__ import annotations
