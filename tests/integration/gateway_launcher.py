@@ -31,9 +31,9 @@ DEFAULT_GATE_MAX_SECONDS = 60  # a gate never released ends as an `unknown` outc
 
 
 class GatedLoggedProvider:
-    """Optional test-only selectors (both unset = the 1.6 behaviour: every call is gated):
+    """Optional test-only selectors (both unset = every call is gated):
     GATE_ONLY_INPUT: only a request whose `input` equals this exact string waits on the
-    release file; every other request returns at once (the 1.7 stress test uses it to keep
+    release file; every other request returns at once (the budget stress test uses it to keep
     tenant B's requests flowing while tenant A's are held). The value is never logged.
     GATE_MAX_SECONDS: how long a gated call waits before answering `unknown`."""
 

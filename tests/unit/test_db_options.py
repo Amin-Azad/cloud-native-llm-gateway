@@ -1,4 +1,4 @@
-"""The runtime pool's connection startup options (F2). No database is contacted: the pool is
+"""The runtime pool's connection startup options. No database is contacted: the pool is
 built with `open=False`, so nothing here can reach any database."""
 
 from __future__ import annotations

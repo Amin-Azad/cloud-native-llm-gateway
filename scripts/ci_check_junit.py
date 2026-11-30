@@ -3,25 +3,22 @@
 
 Usage: python3 -I scripts/ci_check_junit.py --min-tests N <junit.xml>
 
-pytest's own exit status is NOT touched: the workflow runs pytest in its own step (which fails
-the job by itself) and runs this gate afterwards, so a failing pytest is never masked. The gate
-adds what pytest's exit status does not say: the file must exist and parse, the run must not be
-empty, nothing may be skipped (an xfail is recorded as skipped, so it is rejected too), and at
-least N tests must have passed.
+The workflow runs pytest in its own step and this gate afterwards, so a failing pytest is never
+masked. The gate adds what pytest's exit status does not say: the file must exist and parse, the
+run must not be empty, nothing may be skipped (an xfail is recorded as skipped, so it is
+rejected too), and at least N tests must have passed.
 
 Rejected: missing file, malformed XML, unexpected root, any layout other than <testsuites> of
-<testsuite> or a bare <testsuite> (nested suites, orphan test cases, other children of
-<testsuites>), no test cases, a `tests` attribute that disagrees with the test cases, any
-skipped, failed or errored test, and fewer than N passing tests.
+<testsuite> or a bare <testsuite>, no test cases, a `tests` attribute that disagrees with the
+test cases, any skipped, failed or errored test, and fewer than N passing tests.
 
---min-tests is required and has no default, so the check cannot be dropped by omission. N is a
-positive integer written into the workflow by hand. It is compared with the number of passing
-test cases counted from the elements, after every consistency check above, never with the
-unverified `tests` attribute. It is a tripwire against tests disappearing, not proof that every
-intended test ran.
+--min-tests is required and has no default, so the check cannot be dropped by omission. N is
+compared with the number of passing test cases counted from the elements, after the consistency
+checks, never with the unverified `tests` attribute. It is a tripwire against tests
+disappearing, not proof that every intended test ran.
 
-Output is aggregate counts only. Test names, messages, tracebacks and tag names from the file are
-never printed, because a failure can carry sensitive text.
+Output is aggregate counts only: a failure can carry sensitive text, so test names, messages and
+tracebacks are never printed.
 
 Exit codes: 0 accepted, 1 rejected, 2 wrong usage (including a missing or invalid --min-tests).
 """

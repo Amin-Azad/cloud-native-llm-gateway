@@ -5,13 +5,10 @@ stored repository secrets**: nothing is configured in GitHub. The `test` job doe
 **ephemeral database credentials** in every run (random, masked in logs, discarded when the job
 ends). It pushes nothing and calls no model provider. Mock mode is all it needs.
 
-> **Required status checks: PENDING.** No branch protection or ruleset is configured, so no
-> check is required to merge yet. The workflow itself has run on GitHub, on a pull request (run
-> 46255341518) and on a push to `main` (run 46256063398); what has not been done or verified is
-> the required-check configuration. The repository is private on GitHub Free, where
-> branch protection and rulesets are not available. They are set up after the release wrap-up
-> and the full-history security audit, before tagging v0.1.0. This page is updated to
-> "configured and verified" only after the verification steps at the end have been done.
+> **Required status checks: not configured.** No branch protection or ruleset is set up, so no
+> check is required to merge yet. The workflow runs on every pull request and on pushes to
+> `main`; only the required-check configuration is missing. See
+> [Branch protection](#branch-protection-not-configured) for the intended settings.
 
 ## Jobs
 
@@ -252,10 +249,10 @@ Durations change with runner load and registry speed. These are two runs, not a 
 billed minutes were not measured. The same suite takes roughly 2 to 4.5 minutes on the
 development machine, depending on the machine and its load.
 
-## Branch protection (PENDING)
+## Branch protection (not configured)
 
-Status: **not configured**. Planned after the release wrap-up and full-history security audit,
-before tagging v0.1.0. The repository stays private until then.
+Status: **not configured.** Branch protection and rulesets are not available for a private
+repository on GitHub Free; they are intended for when the repository is public.
 
 When the ruleset is active, **every change to `main` must go through a pull request, including
 the repository owner's own changes.** There is no direct push, no force push and no bypass.
@@ -277,7 +274,7 @@ With classic branch protection instead: Settings → Branches → Add rule for `
 three checks, "Require branches to be up to date", and **"Do not allow bypassing the above
 settings"** (older UIs call it "Include administrators").
 
-Verify before changing the status above:
+Verify before treating the checks as required:
 
 - `gh api repos/<owner>/<repo>/rulesets` shows the ruleset with enforcement `active`.
 - A direct push to `main` is rejected.

@@ -7,7 +7,7 @@ and whether the tenant has budget left, calls the model provider, and records th
 in a PostgreSQL ledger. It contains no logic specific to any one application, and the provider
 sits behind a small interface.
 
-> **Status: release R1, interim README.** R1 runs **locally** with a deterministic **mock
+> **Status: release R1.** R1 runs **locally** with a deterministic **mock
 > provider**. No real model provider has ever been called, no cloud deployment exists, and no
 > Azure credentials are needed or used. Costs are fake prices chosen for testing. This is not
 > described or tested as production-ready. See [Known limitations](#known-limitations).
@@ -20,7 +20,7 @@ sits behind a small interface.
 | Per-tenant model allowlists and monthly budgets from config files | A key revocation tool or workflow, and key expiry (the database and authentication support a revoked state) |
 | PostgreSQL ledger: reserve, provider call, settle, in integer micro-USD | A supported administrative recovery mechanism for reservations left in `reserved` |
 | Tenant-scoped idempotency keys | Streaming, response caching |
-| Deterministic mock provider (success, failure, timeout, unknown outcome) | Enforced branch protection (pending) |
+| Deterministic mock provider (success, failure, timeout, unknown outcome) | Enforced branch protection (not configured) |
 | Docker image and Docker Compose stack, GitHub Actions CI | |
 | Two example consumers (Python and Node.js) | |
 
@@ -287,10 +287,7 @@ For writing your own client, see [`docs/integration.md`](docs/integration.md).
 
 **Test collection** at the current baseline: **776 tests**, of which **484 are unit tests**
 and **292 are integration tests** (`pytest --collect-only`). The concurrency tests are a subset
-of the integration tests. The previous baselines were 725 tests (440 unit + 285 integration)
-and, before the CI gate's minimum-count check, 717 tests (432 unit); the 51 tests added since 725
-cover the database timeouts (44 unit, 7 integration). The results table below was recorded at the
-earlier 717-test baseline and is kept as it was.
+of the integration tests.
 
 **What the tests run against**
 - The integration tests use a real PostgreSQL 17. They **fail, they do not skip**, when the
@@ -305,23 +302,16 @@ earlier 717-test baseline and is kept as it was.
 
 | Run | Where | Result |
 | --- | --- | --- |
-| Pull request #1, run `46255341518` (commit `9aadef1`) | GitHub Actions | `static`, `test`, `image-scan` all passed. `717 passed, 1 warning`; gate `tests=717 passed=717 failed=0 errors=0 skipped=0`; image-scan passed: no fixable HIGH or CRITICAL finding (the Trivy table showed 0 for the Debian 13.8 layer and every Python package row) |
-| Push to `main`, run `46256063398` (commit `c6e81cf`) | GitHub Actions | All three jobs passed. `717 passed, 1 warning in 68.83s`; gate `tests=717 passed=717 failed=0 errors=0 skipped=0`; image-scan passed: no fixable HIGH or CRITICAL finding (the Trivy table showed 0 for the Debian 13.8 layer and every Python package row) |
-| `main` at `c6e81cf` | Author's own machine | `717 passed, 0 skipped`, 1 known warning, 229.45 s (reported by the author) |
+| Pull request #4, run `46314565912` (commit `95af61f`) | GitHub Actions | `static`, `test` and `image-scan` passed. `776 passed, 1 warning in 90.92s`; gate `tests=776 passed=776 failed=0 errors=0 skipped=0`; Trivy reported 0 for the Debian 13.8 layer |
+| Push to `main`, run `46314961132` (commit `d57e1fc`) | GitHub Actions | `static`, `test` and `image-scan` passed. `776 passed, 1 warning in 69.62s`; gate `tests=776 passed=776 failed=0 errors=0 skipped=0`; Trivy reported 0 for the Debian 13.8 layer |
 
-**Manual end-to-end check (2026-11-29, reported by the author, local mock provider only).**
-The README's curl flow and both example consumers were run by hand against the Compose stack.
-- *curl flow* (`demo-retail`): a request settled at 100 micro-USD against a 164 micro-USD
-  estimate, with `replayed: false`. Repeating it with the same idempotency key returned the
-  original request id with `replayed: true`, `output: null` and `usage: null`, and the usage
-  totals did not change.
-- *Python example* (`demo-retail`): exit 0, settled 41 micro-USD.
-- *Node.js example* (`demo-docs`): exit 0, settled 103 micro-USD, effective output cap 200.
-- *Isolation*: after the `demo-docs` request, `demo-retail`'s usage was unchanged.
-- In every check the reserved and uncertain amounts ended at zero.
-
-These totals are cumulative for the tenant's month, and this is a mock-provider workload on one
-machine. It is not evidence about a real provider or about availability isolation.
+**Manual end-to-end check (local mock provider only).** The curl flow above and both example
+consumers were run by hand against the Compose stack. Requests settled below their estimates;
+repeating a request with the same idempotency key returned the original request id with
+`replayed: true`, `output: null` and no additional charge; each example consumer exited 0; one
+tenant's usage was unchanged by the other's requests; and reserved and uncertain amounts ended at
+zero. This is a mock-provider workload on one machine. It is not evidence about a real provider
+or about availability isolation.
 
 The one warning is a deprecation notice from the Starlette test client about using `httpx`; it
 concerns the tests only, not the gateway.
@@ -360,9 +350,9 @@ cannot delay other tenants (see the limitations), and it does not cover a real p
   (including xfail), failed or errored test, or a test count that disagrees with the cases in
   the file. It also requires a minimum number of passing tests (`--min-tests`, a required
   argument set by hand in the workflow, currently 776). Deleting tests fails CI when the
-  passing count falls below that configured minimum. The floor is a tripwire, not proof that every intended test ran: replacing a test
-  with a trivial one still passes, and the number has to be raised by hand when tests are added.
-  The runs in the table below were made before this check existed.
+  passing count falls below that configured minimum. The floor is a tripwire, not proof that
+  every intended test ran: replacing a test with a trivial one still passes, and the number has
+  to be raised by hand when tests are added.
 - **Trivy scope.** The scan covers known vulnerabilities (`--scanners vuln`) of severity HIGH
   and CRITICAL, **fixable ones only** (`--ignore-unfixed`), in the operating-system and Python
   packages of the built image. It does not scan for secrets or misconfiguration. A clean result
@@ -539,9 +529,8 @@ These are known and not yet fixed, unless stated otherwise.
   unless an explicit exclusion matches them (`__pycache__`, `*.pyc`, `*.egg-info`, `.env*`,
   `*.pem`, `*.key`). Any other file placed there, whatever its name, is included, and
   `migrations/` and `config/` are copied whole into the image.
-- **Branch protection is pending.** No required status checks are configured, so passing CI is
-  not enforced before merging. The repository is private, and the required-check setup is
-  planned before any public release.
+- **Branch protection is not configured.** No required status checks are set up, so passing CI
+  is not enforced before merging. See [`docs/ci.md`](docs/ci.md#branch-protection-not-configured).
 - The JUnit gate's minimum test count is a hand-maintained number (see above). The image scan
   depends on a live vulnerability database and on Debian's security repository at build time.
   The Dockerfile no longer pins a BuildKit frontend, so the frontend version depends on the
@@ -559,3 +548,5 @@ These are known and not yet fixed, unless stated otherwise.
 - Example consumers:
   [`examples/product-description/`](examples/product-description/README.md) and
   [`examples/document-summary/`](examples/document-summary/README.md).
+- [`SECURITY.md`](SECURITY.md): supported versions and how to report a vulnerability.
+- [`LICENSE`](LICENSE): MIT.

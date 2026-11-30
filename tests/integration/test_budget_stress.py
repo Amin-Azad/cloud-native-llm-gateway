@@ -1,63 +1,51 @@
-"""Budget stress test (Prompt 1.7): 50 parallel requests, two real gateway processes, real PostgreSQL.
+"""Budget stress test: 50 parallel requests, two real gateway processes, real PostgreSQL.
 
 Tenant A's budget is exactly 10 x E + E/2 (E = the deterministic per-request estimate), so at
 most 10 reservations fit at once. The test provider blocks A's requests on a release file, so
-all 10 accepted reservations are held at the same time:
+all 10 accepted reservations are held at the same time. Gated phase (deterministic): exactly
+10 x 200 held + 40 x 402 budget_exceeded for A, while tenant B (a different input, not gated,
+large budget) is admitted and fully settled.
 
-  gated phase (deterministic): exactly 10 x 200 held + 40 x 402 budget_exceeded for A, while
-  tenant B (a different input, not gated, large budget) is admitted and fully settled.
+A sampler on its own connection reads both tenants' counters in ONE statement, repeatedly, and
+checks reserved + settled + uncertain <= limit on every sample. It observes COMMITTED snapshots
+only. The stronger proof is the gate: A's committed exposure is exactly 10 x E with exactly 10
+reserved rows, and the 40 others were refused.
 
-A sampler on its own connection reads both tenants' counters in ONE statement, again and
-again, and checks reserved + settled + uncertain <= limit on every sample. It observes
-COMMITTED snapshots; it does not and cannot observe every possible database state. The
-stronger proof is the gate: A's committed exposure is exactly 10 x E with exactly 10 reserved
-rows, and the 40 others were refused.
+Pile-up gate: before any request is sent, the test holds a row lock on A's period row (an open
+`UPDATE` by the runtime role on its own connection). All 50 requests queue inside the gateways;
+the test waits until at least MIN_BLOCKED backends are queued behind the lock (direct or
+indirect blockers, observed with pg_blocking_pids) and then drops it, so the queued reserves
+are released together instead of racing on thread-start timing. With the real code they queue at
+`SELECT ... FOR UPDATE` and run one at a time; without that lock they would all read the same
+counters, queue at the counter UPDATE and all be admitted. While the lock is held every
+connection of both pools is busy, so tenant B is sent only after the lock is dropped.
 
-Pile-up gate: before any request is sent, the test holds a row lock on A's period row (an
-open `UPDATE` by the runtime role on its own connection). All 50 requests then queue up inside
-the gateways, the test waits until at least MIN_BLOCKED backends are queued behind the lock
-(direct or indirect blockers, observed with pg_blocking_pids), and drops the lock. The queued
-reserves are released together, so the race is not left to thread-start timing. With the real
-code they queue at `SELECT ... FOR UPDATE` and then run one at a time; if that lock is removed
-they all read the same counters, queue at the counter UPDATE and are all admitted. While the
-lock is held no request can be answered, and every connection of both pools is busy: tenant B
-is therefore sent when the lock is dropped, not before (a stalled tenant can starve another
-tenant's requests of pool connections; see the carry-forwards).
+Scope: the bounded-usage scenario. Over-bound provider usage (ADR 0002) is excluded: the test
+provider always reports usage inside the reservation bound.
 
-Scope: the BOUNDED-USAGE scenario. Over-bound provider usage (Option B in ADR 0002, where a
-tenant can exceed its limit by an unquantified amount) is excluded: the test provider always
-reports usage inside the reservation bound.
-
-Pool and timeouts the test relies on (all set explicitly in the gateway environment):
-  - database pool: max 10 connections per process, 10 s wait for a connection, 3 s connect.
-    A request holds a connection only for the key lookup and for the reserve transaction
-    (milliseconds, serialized by the tenant's period-row lock). A held reservation holds NO
-    connection (reserve -> commit -> provider -> settle in a new transaction). With 25 requests
-    per process at most 10 sit in reserve at once and the other 15 wait for a connection,
-    for about the time 25 serialized reserves take (tens of milliseconds, not seconds), far
-    below the pool wait. During the pile-up all 20 connections are held by queued reserves
-    and the other 30 requests wait for one; the pile-up is detected and released within 5 s,
-    half of the 10 s pool wait. Two processes use at most 20 connections plus a few of the
-    test's. Any 503, 5xx, timeout or other status fails the test.
-  - ordering of bounds: pile-up wait (5 s) < pool wait (10 s) < other test deadlines (20 s)
+Pool and timeouts (all set explicitly in the gateway environment):
+  - Database pool: max 10 connections per process, 10 s wait for a connection, 3 s connect. A
+    request holds a connection only for the key lookup and the reserve transaction
+    (milliseconds, serialized by the period-row lock); a held reservation holds none. During
+    the pile-up all 20 connections are held by queued reserves and the other 30 requests wait
+    for one; the pile-up is released within 5 s, half of the pool wait. Any 503, 5xx, timeout or
+    other status fails the test.
+  - Ordering of bounds: pile-up wait (5 s) < pool wait (10 s) < other test deadlines (20 s)
     < provider gate (100 s) < HTTP client (110 s) < gateway provider timeout (120 s).
-  - database waits (F2): the runtime defaults (lock 2 s, statement 10 s) would end this test's
-    deliberately held lock with 503s, so the gateways run with lock 15 s / statement 30 s
-    (DB_LOCK_TIMEOUT_MS / DB_STATEMENT_TIMEOUT_MS below). Why those values: the pile-up is
-    released within 5 s of the lock being taken, so no queued reserve should wait anywhere near
-    15 s (10 s of margin). (The pool wait and the lock wait happen at different stages of a
-    request, so neither is claimed to end before the other.) 30 s is above this test's own 20 s
-    internal deadline (TEST_DEADLINE); it is below the provider gate (100 s), the HTTP client
-    (110 s) and the gateway provider timeout (120 s), which are separate bounds. The larger
-    settings preserve the deliberately prolonged contention this test is built around. How this
-    exact scenario behaves under the runtime defaults was NOT measured. The timeouts themselves
-    are exercised by their own tests (test_db_timeouts.py), with short values.
-  - LLMGW_AUTH_CONCURRENCY=16 (production default 2) so the per-process Argon2 semaphore does
-    not throttle requests into reserve one or two at a time and hide a missing lock.
+  - Database waits: the runtime defaults (lock 2 s, statement 10 s) would end the deliberately
+    held lock with 503s, so the gateways run with lock 15 s / statement 30 s
+    (DB_LOCK_TIMEOUT_MS / DB_STATEMENT_TIMEOUT_MS below). The pile-up is released within 5 s,
+    leaving 10 s of margin under the lock timeout; 30 s is above the test's own 20 s deadline
+    (TEST_DEADLINE) and below the provider gate. The pool wait and the lock wait occur at
+    different stages of a request, so neither is claimed to end before the other. Behaviour of
+    this scenario under the runtime defaults was not measured; the timeouts are exercised with
+    short values in `test_db_timeouts.py`.
+  - LLMGW_AUTH_CONCURRENCY=16 (production default 2), so the per-process Argon2 semaphore does
+    not feed requests into reserve one or two at a time and hide a missing lock.
 
 Every wait is bounded and fails with a message. Gateway processes are killed and reaped, the
-sampler is stopped, and the executor is shut down without waiting, in `finally`. This test
-FAILS (never skips) when PostgreSQL or a gateway process is unavailable.
+sampler is stopped and the executor is shut down in `finally`. The test FAILS (never skips) when
+PostgreSQL or a gateway process is unavailable.
 """
 
 from __future__ import annotations
@@ -119,7 +107,7 @@ display_name: Stress test tenant
 owner: stress-test
 applications:
   - app_id: {app}
-    description: Synthetic application for the 1.7 stress test
+    description: Synthetic application for the budget stress test
 allowed_models: [mock-small]
 monthly_budget_usd: "{budget}"
 max_input_bytes: 4000

@@ -2,7 +2,7 @@
 
 Each worker is `tests/integration/settle_worker.py`: its own interpreter, its own connection
 pool, the runtime role. They are released together by a go-file so their transactions truly
-overlap. The 50-request budget race across gateway processes belongs to Prompt 1.7.
+overlap. The 50-request budget race across gateway processes is `test_budget_stress.py`.
 """
 
 from __future__ import annotations

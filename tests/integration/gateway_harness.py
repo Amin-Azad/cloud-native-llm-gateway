@@ -1,6 +1,6 @@
 """Shared test harness: N real gateway processes (uvicorn, real HTTP) on one PostgreSQL.
 
-Used by the 1.6 idempotency tests and the 1.7 budget stress test. Each process runs
+Used by the idempotency process tests and the budget stress test. Each process runs
 `tests.integration.gateway_launcher` (test-only; the provider is injected, the production mock
 is untouched). Nothing here is production code.
 
