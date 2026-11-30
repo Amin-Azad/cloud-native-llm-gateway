@@ -20,7 +20,7 @@ sits behind a small interface.
 | Per-tenant model allowlists and monthly budgets from config files | A key revocation tool or workflow, and key expiry (the database and authentication support a revoked state) |
 | PostgreSQL ledger: reserve, provider call, settle, in integer micro-USD | A supported administrative recovery mechanism for reservations left in `reserved` |
 | Tenant-scoped idempotency keys | Streaming, response caching |
-| Deterministic mock provider (success, failure, timeout, unknown outcome) | Enforced branch protection (not configured) |
+| Deterministic mock provider (success, failure, timeout, unknown outcome) | |
 | Docker image and Docker Compose stack, GitHub Actions CI | |
 | Two example consumers (Python and Node.js) | |
 
@@ -34,14 +34,38 @@ the Compose stack is checked by hand, not by the test suite.
 
 ```mermaid
 flowchart LR
-  C["HTTP clients<br/>(any language)"] --> A["FastAPI app<br/>/v1/generate, /v1/usage<br/>/healthz, /readyz"]
-  A --> AU["Tenant authentication<br/>API key, Argon2id<br/>key to application to tenant"]
-  AU --> G["Generate service<br/>allowlist, input limit,<br/>reserve, call, settle"]
-  G --> P["Provider interface"]
-  P --> M["Deterministic mock provider<br/>(the only provider in R1)"]
-  AU --> DB[("PostgreSQL<br/>api_keys, budget_periods, requests")]
-  G --> DB
+    subgraph CLIENTS["Independent applications"]
+        PY["Python<br/>Retail tenant"]
+        JS["Node.js<br/>Document tenant"]
+    end
+    subgraph LOCAL["Local Docker Compose"]
+        GW["FastAPI gateway<br/>API key authentication<br/>Tenant policies<br/>Idempotency and orchestration<br/>Embedded mock provider"]
+        DB[("PostgreSQL<br/>API keys and budgets<br/>Financial request ledger<br/>Integer micro-USD")]
+        GW -->|"Reserve and settle"| DB
+    end
+    PY -->|"HTTP"| GW
+    JS -->|"HTTP"| GW
+    classDef clients fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef gateway fill:#eff6ff,stroke:#2563eb,color:#172554
+    classDef ledger fill:#dcfce7,stroke:#15803d,color:#14532d
+    class PY,JS clients
+    class GW gateway
+    class DB ledger
 ```
+
+### Financial request lifecycle
+
+```mermaid
+flowchart LR
+    A["01 RESERVE<br/>Atomic transaction<br/>Commit budget reservation"] --> B["02 CALL<br/>Provider invoked once<br/>No open DB transaction"]
+    B --> C["03 SETTLE<br/>New atomic transaction<br/>Original budget period"]
+    classDef money fill:#dcfce7,stroke:#15803d,color:#14532d
+    classDef providerStep fill:#eff6ff,stroke:#2563eb,color:#172554
+    class A,C money
+    class B providerStep
+```
+
+The diagram depicts the successful request path; rejected requests and idempotent replays do not invoke the provider. Unknown outcomes retain budget exposure.
 
 **The flow for one `POST /v1/generate` request**
 
@@ -304,6 +328,7 @@ of the integration tests.
 | --- | --- | --- |
 | Pull request #4, run `46314565912` (commit `95af61f`) | GitHub Actions | `static`, `test` and `image-scan` passed. `776 passed, 1 warning in 90.92s`; gate `tests=776 passed=776 failed=0 errors=0 skipped=0`; Trivy reported 0 for the Debian 13.8 layer |
 | Push to `main`, run `46314961132` (commit `d57e1fc`) | GitHub Actions | `static`, `test` and `image-scan` passed. `776 passed, 1 warning in 69.62s`; gate `tests=776 passed=776 failed=0 errors=0 skipped=0`; Trivy reported 0 for the Debian 13.8 layer |
+| Push to `main`, [run 46399629747](https://github.com/Amin-Azad/cloud-native-llm-gateway/actions/runs/46399629747) (release commit `409417d`) | GitHub Actions | `static`, `test` and `image-scan` passed. `776 passed, 1 warning in 81.80s`; gate `tests=776 passed=776 failed=0 errors=0 skipped=0` |
 
 **Manual end-to-end check (local mock provider only).** The curl flow above and both example
 consumers were run by hand against the Compose stack. Requests settled below their estimates;
@@ -529,8 +554,7 @@ These are known and not yet fixed, unless stated otherwise.
   unless an explicit exclusion matches them (`__pycache__`, `*.pyc`, `*.egg-info`, `.env*`,
   `*.pem`, `*.key`). Any other file placed there, whatever its name, is included, and
   `migrations/` and `config/` are copied whole into the image.
-- **Branch protection is not configured.** No required status checks are set up, so passing CI
-  is not enforced before merging. See [`docs/ci.md`](docs/ci.md#branch-protection-not-configured).
+- **Branch protection is configured.** Since 2026-11-30, `main` requires pull requests and passing `static`, `test` and `image-scan` checks, including for administrators. See [`docs/ci.md`](docs/ci.md#branch-protection).
 - The JUnit gate's minimum test count is a hand-maintained number (see above). The image scan
   depends on a live vulnerability database and on Debian's security repository at build time.
   The Dockerfile no longer pins a BuildKit frontend, so the frontend version depends on the
@@ -544,7 +568,7 @@ These are known and not yet fixed, unless stated otherwise.
   requests, idempotency, budgets, errors, retry rules, logging).
 - [`docs/api/v1.md`](docs/api/v1.md): the HTTP API reference.
 - [`docs/adr/`](docs/adr/): architecture decision records.
-- [`docs/ci.md`](docs/ci.md): the CI workflow, image scanning and the branch-protection plan.
+- [`docs/ci.md`](docs/ci.md): the CI workflow, image scanning and branch protection.
 - Example consumers:
   [`examples/product-description/`](examples/product-description/README.md) and
   [`examples/document-summary/`](examples/document-summary/README.md).
